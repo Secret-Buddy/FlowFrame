@@ -2,3 +2,5 @@ runtime/
 engine/rife-models/
 __pycache__/
 *.pyc
+installer/build/
+installer/Output/

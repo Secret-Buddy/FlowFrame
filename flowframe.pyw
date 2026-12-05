@@ -22,7 +22,8 @@ try:
 except ImportError:  # tray icon is optional
     pystray = None
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)  # running as FlowFrame.exe (installed) instead of the .pyw script
+APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 RUNTIME = os.path.join(APP_DIR, "runtime")
 ENGINE = os.path.join(APP_DIR, "engine", "flowframe.vpy")
 INPUT_CONF = os.path.join(APP_DIR, "engine", "input.conf")
@@ -60,6 +61,8 @@ DEFAULTS = {
     # convert
     "conv_format": "mkv", "conv_quality": 17,
     "theme": "Aurora",
+    # appearance
+    "accent": "", "corners": "round", "ui_scale": 1.0,
 }
 
 PROFILES = {
@@ -135,8 +138,6 @@ PAGES = {
             ("slang", "Preferred subtitle language", "e.g. eng,hin", "text"),
         ]),
         ("App", [
-            ("theme", "Theme", "Colour combination of FlowFrame",
-             [(t, t) for t in ("Aurora", "Teal", "Sunset", "Ocean", "Light")]),
             ("autostart", "Start with Windows", "Runs quietly in the tray", ON_OFF),
             ("tray", "Close button", "Where the window goes when closed",
              [(True, "Minimize to tray"), (False, "Exit")]),
@@ -166,7 +167,7 @@ PAGES = {
 ENGINE_KEYS = PROFILE_KEYS | {"enabled", "target", "custom_fps", "max_source_fps", "truemotion", "scene_change",
                               "auto_4k", "threads", "overlap"}
 NAV = [("Home", "\uE80F"), ("Interpolation", "\uE714"), ("Performance", "\uE9D9"), ("Player", "\uE768"),
-       ("Audio & Sync", "\uE767"), ("Convert", "\uE8AB")]
+       ("Audio & Sync", "\uE767"), ("Convert", "\uE8AB"), ("Appearance", "\uE790")]
 PAGE_SUB = {
     "Home": "Your smooth-motion control centre",
     "Interpolation": "How new in-between frames are made",
@@ -174,6 +175,7 @@ PAGE_SUB = {
     "Player": "Default player, playback and languages",
     "Audio & Sync": "Lip-sync stays locked automatically",
     "Convert": "Save a smooth high-fps copy of a video",
+    "Appearance": "Themes, glass effects, colours and size",
 }
 
 # colour themes
@@ -199,15 +201,85 @@ THEMES = {
                   NAVSEL="#efebff", NAVHOV="#f4f5f9", SWCARD="#f1eeff", OFF="#c5c9d6",
                   OK="#16a34a", WARN="#d97706", BAD="#dc2626"),
 }
+# Glass themes: Windows 11 blurs the desktop behind the window (Acrylic) or tints it with the wallpaper (Mica).
+# Pure black pixels show the glass; every other colour is ADDED on top of it, so these palettes are dark on
+# purpose (#12102a on glass looks like a frosted violet card). EDGE draws the thin light rim of glass cards.
+THEMES.update({
+    "Glass Aurora": dict(GLASS="acrylic", BG="#000000", NAVBG="#000000", CARD="#120f2a", CHIP="#251f4d",
+                         LINE="#2a2552", TXT="#ffffff", DIM="#e6e0ff", FAINT="#bcb4e2", ACC="#6a35e8",
+                         ACC2="#c0266f", ACC_FG="#ffffff", NAVSEL="#221c4c", NAVHOV="#130f2c", SWCARD="#17123a",
+                         OFF="#3c3566", OK="#2fbf86", WARN="#d99a12", BAD="#d84a62", EDGE="#2f2960"),
+    "Glass Ocean": dict(GLASS="acrylic", BG="#000000", NAVBG="#000000", CARD="#081a2e", CHIP="#12304f",
+                        LINE="#153255", TXT="#ffffff", DIM="#dcefff", FAINT="#a9c6e6", ACC="#1667d9",
+                        ACC2="#06899f", ACC_FG="#ffffff", NAVSEL="#0f2c50", NAVHOV="#0a1c33", SWCARD="#0c2240",
+                        OFF="#2c4a6e", OK="#1fb57c", WARN="#d99a12", BAD="#d84a62", EDGE="#1a3d66"),
+    "Mica": dict(GLASS="mica", BG="#000000", NAVBG="#000000", CARD="#17171f", CHIP="#2a2a36", LINE="#2a2a34",
+                 TXT="#ffffff", DIM="#c9c9d6", FAINT="#8f8fa0", ACC="#14b8a6", ACC2="#6366f1", ACC_FG="#ffffff",
+                 NAVSEL="#262632", NAVHOV="#18181f", SWCARD="#1d1d27", OFF="#45455a",
+                 OK="#34d399", WARN="#fbbf24", BAD="#fb7185", EDGE="#30303e"),
+    "Midnight": dict(BG="#000000", NAVBG="#07070a", CARD="#0f0f14", CHIP="#1c1c24", LINE="#1c1c24", TXT="#f5f5f7",
+                     DIM="#a1a1aa", FAINT="#63636e", ACC="#f59e0b", ACC2="#ef4444", ACC_FG="#1a1000",
+                     NAVSEL="#17171e", NAVHOV="#101015", SWCARD="#121218", OFF="#3f3f46",
+                     OK="#22c55e", WARN="#facc15", BAD="#f87171", EDGE="#1f1f27"),
+})
+THEME_ORDER = ["Aurora", "Glass Aurora", "Glass Ocean", "Mica", "Teal", "Sunset", "Ocean", "Midnight", "Light"]
+# accent presets: (name, colour)
+ACCENTS = [("Violet", "#8b5cf6"), ("Pink", "#ec4899"), ("Red", "#ef4444"), ("Orange", "#f97316"),
+           ("Gold", "#f59e0b"), ("Lime", "#84cc16"), ("Green", "#22c55e"), ("Teal", "#14b8a6"),
+           ("Cyan", "#06b6d4"), ("Blue", "#3b82f6"), ("Indigo", "#6366f1")]
+CORNERS = {"round": 1.0, "soft": 0.5, "square": 0.15}
+
 BG = NAVBG = CARD = CHIP = LINE = TXT = DIM = FAINT = ACC = ACC2 = ACC_FG = NAVSEL = NAVHOV = SWCARD = OFF = ""
-OK = WARN = BAD = ""
+OK = WARN = BAD = EDGE = ""
+GLASS = None
+CORNER = 1.0
 
 
-def apply_theme(name):
-    globals().update(THEMES.get(name, THEMES["Aurora"]))
+def _rgb(c):
+    return [int(c[i:i + 2], 16) for i in (1, 3, 5)]
 
 
-apply_theme("Aurora")
+def _hue_shift(c, deg):
+    import colorsys
+    r, g, b = (x / 255 for x in _rgb(c))
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    r, g, b = colorsys.hls_to_rgb((h + deg / 360) % 1, l, s)
+    return "#%02x%02x%02x" % (int(r * 255), int(g * 255), int(b * 255))
+
+
+def apply_theme(name, accent="", corners="round"):
+    """Set the module colour globals from a theme, an optional custom accent and the corner style."""
+    t = dict(GLASS=None, EDGE="")
+    t.update(THEMES.get(name, THEMES["Aurora"]))
+    if accent:
+        acc = accent
+        if t["GLASS"]:  # glass adds the backdrop's light, so a darker accent ends up the chosen colour
+            acc = mix(acc, "#000000", 0.30)
+        r, g, b = _rgb(acc)
+        t.update(ACC=acc, ACC2=_hue_shift(acc, 42),
+                 ACC_FG="#ffffff" if t["GLASS"] or 0.299 * r + 0.587 * g + 0.114 * b < 170 else "#111111")
+    if t["GLASS"] and not GLASS_OK:  # Windows 10 / old Windows 11: no backdrop, use a solid dark window
+        t.update(GLASS=None, BG=mix(t["CARD"], "#000000", 0.45), NAVBG=mix(t["CARD"], "#000000", 0.25))
+    t["CORNER"] = CORNERS.get(corners, 1.0)
+    globals().update(t)
+
+
+try:  # system backdrops (Mica / Acrylic) need Windows 11 22H2 (build 22621)
+    GLASS_OK = sys.getwindowsversion().build >= 22621
+except AttributeError:
+    GLASS_OK = False
+
+
+def on_glass(c):
+    """Colour to draw so it LOOKS like c on the current glass (glass adds the backdrop's light)."""
+    back = {"acrylic": (0x4b, 0x4b, 0x5a), "mica": (0x20, 0x20, 0x27)}.get(GLASS)
+    if not back or not c or not c.startswith("#"):
+        return c
+    return "#%02x%02x%02x" % tuple(max(0, a - b) for a, b in zip(_rgb(c), back))
+
+
+def apply_cfg_theme(cfg):
+    apply_theme(cfg.get("theme", "Aurora"), cfg.get("accent", ""), cfg.get("corners", "round"))
 UI, UIB, ICON = "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe Fluent Icons"
 K = 1.0  # display scale, set by App
 
@@ -235,6 +307,42 @@ def engine_env():
 
 def vf_string():
     return f'@ff:vapoursynth="{ENGINE}":buffered-frames=6:concurrent-frames=auto'
+
+
+def source_info(path):
+    """What Convert needs to know about a file: bit depth, colour tags, audio channels/language, subtitles."""
+    info = {"deep": False, "color": {}, "channels": 2, "audio_lang": "", "subs": False}
+    try:
+        r = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, creationflags=NO_WINDOW,
+                           timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return info
+    text = r.stderr.decode("utf-8", "replace")
+    video = re.search(r"Stream #\d+:\d+.*?: Video: [^,]+(?:\([^)]*\))?[^,]*, (\w+)(?:\(([^)]*)\))?", text)
+    if video:
+        pix, extra = video.group(1), [x.strip() for x in (video.group(2) or "").split(",")]
+        tags = [x for x in extra if x and x not in ("progressive", "tv", "pc") and not x.startswith(("top", "bottom"))]
+        hdr = any(t in text for t in ("smpte2084", "arib-std-b67"))
+        info["deep"] = bool(re.search(r"p1[0246]", pix)) or hdr
+        if "tv" in extra or "pc" in extra:
+            info["color"]["color_range"] = "tv" if "tv" in extra else "pc"
+        if tags:
+            parts = tags[0].split("/")
+            if len(parts) == 1:
+                parts = parts * 3  # "bt709" means all three are bt709
+            if len(parts) == 3 and all(re.fullmatch(r"[\w-]+", p) for p in parts):
+                space, prim, trc = parts
+                space = "bt2020nc" if space == "bt2020" else space
+                info["color"].update(colorspace=space, color_primaries=prim, color_trc=trc)
+    audio = re.search(r"Stream #\d+:\d+(?:\[\w+\])?(?:\((\w+)\))?: Audio: [^\n]*?, \d+ Hz, ([^,]+)", text)
+    if audio:
+        info["audio_lang"] = audio.group(1) if audio.group(1) not in (None, "und") else ""
+        layout = audio.group(2).strip()
+        named = {"mono": 1, "stereo": 2, "2.1": 3, "quad": 4, "5.0": 5, "5.1": 6, "6.1": 7, "7.1": 8}
+        m = re.match(r"(\d+) channels", layout)
+        info["channels"] = int(m.group(1)) if m else named.get(layout.split("(")[0], 2)
+    info["subs"] = bool(re.search(r"Stream #\d+:\d+.*: Subtitle:", text))
+    return info
 
 
 def mpv_query(*cmd, timeout=1.5):
@@ -295,11 +403,17 @@ def _pythonw():
     return os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
 
 
+def launch_command(*args):
+    """Command line that starts FlowFrame (the installed exe, or pythonw + this script)."""
+    base = f'"{sys.executable}"' if FROZEN else f'"{_pythonw()}" "{os.path.abspath(__file__)}"'
+    return " ".join([base, *args])
+
+
 def register_file_types():
     """Register FlowFrame as a video player for the current user (HKCU only, fully reversible)."""
     import winreg
     make_icon_file()
-    cmd = f'"{_pythonw()}" "{os.path.abspath(__file__)}" "%1"'
+    cmd = launch_command('"%1"')
     C = winreg.HKEY_CURRENT_USER
 
     def setv(path, name, value):
@@ -386,7 +500,7 @@ def set_autostart(on):
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
         if on:
             winreg.SetValueEx(k, "FlowFrame", 0, winreg.REG_SZ,
-                              f'"{_pythonw()}" "{os.path.abspath(__file__)}" --tray')
+                              launch_command("--tray"))
         else:
             try:
                 winreg.DeleteValue(k, "FlowFrame")
@@ -423,20 +537,24 @@ def mix(c1, c2, t):
     return "#%02x%02x%02x" % tuple(int(x + (y - x) * t) for x, y in zip(a, b))
 
 
+apply_theme("Aurora")
+
+
 class Card(tk.Canvas):
     """Rounded card; put widgets in .body"""
 
     def __init__(self, master, fill=None, pad=20, radius=16, outer=None, outline=None):
         fill, outer = fill or CARD, outer or BG
         super().__init__(master, bg=outer, highlightthickness=0, height=10)
-        self.fill, self.pad, self.radius, self.outline = fill, px(pad), px(radius), outline
+        self.fill, self.pad, self.radius = fill, px(pad), max(px(3), int(px(radius) * CORNER))
+        self.outline = outline or EDGE or None
         self.body = tk.Frame(self, bg=fill)
         self.win = self.create_window(self.pad, self.pad, window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._sync)
         self.bind("<Configure>", self._sync)
 
     def set_outline(self, color):
-        self.outline = color
+        self.outline = color or EDGE or None
         self._sync()
 
     def _sync(self, _=None):
@@ -447,7 +565,7 @@ class Card(tk.Canvas):
         self.itemconfigure(self.win, width=max(1, w - 2 * self.pad))
         self.delete("bg")
         rrect(self, 1, 1, w - 2, h - 2, self.radius, fill=self.fill, outline=self.outline or self.fill,
-              width=px(2) if self.outline else 1, tags="bg")
+              width=(px(2) if self.outline != EDGE else 1) if self.outline else 1, tags="bg")
         self.tag_lower("bg")
 
 
@@ -476,7 +594,7 @@ class Pill(tk.Canvas):
 
     def draw(self, fill):
         self.delete("all")
-        rrect(self, 0, 0, self.w - 1, self.h - 1, self.h // 2, fill=fill, outline=fill)
+        rrect(self, 0, 0, self.w - 1, self.h - 1, max(px(3), int(self.h // 2 * CORNER)), fill=fill, outline=fill)
         fg = ACC_FG if self.selected else self.fg
         x = self.w // 2
         if self.icon:
@@ -612,7 +730,8 @@ class NavItem(tk.Canvas):
         self.delete("all")
         w, h = px(204), px(44)
         if self.active or hover:
-            rrect(self, 0, 0, w - 1, h - 1, px(10), fill=NAVSEL if self.active else NAVHOV, outline="")
+            rrect(self, 0, 0, w - 1, h - 1, max(px(3), int(px(10) * CORNER)), fill=NAVSEL if self.active else NAVHOV,
+                  outline="")
         if self.active:
             rrect(self, 0, px(12), px(4), h - px(12), px(2), fill=ACC, outline=ACC)
         col = TXT if self.active else DIM
@@ -645,13 +764,12 @@ class App(tk.Tk):
     def __init__(self):
         global K
         super().__init__()
-        K = self.winfo_fpixels("1i") / 96.0  # display scaling (1.0 = 100%, 1.5 = 150%)
+        self._dpi = self.winfo_fpixels("1i")  # 96 = 100 %, 144 = 150 % Windows scaling
+        self.cfg = load_cfg()
+        self._apply_scale()
         self.title("FlowFrame")
         self.geometry(f"{px(1180)}x{px(760)}")
-        self.minsize(px(1040), px(620))
-        self.configure(bg=BG)
-        self.cfg = load_cfg()
-        apply_theme(self.cfg.get("theme", "Aurora"))
+        apply_cfg_theme(self.cfg)
         self.configure(bg=BG)
         self.controls, self.pages, self.nav = {}, {}, {}
         self.mpv_proc = None
@@ -672,12 +790,30 @@ class App(tk.Tk):
         self._start_single_instance_server()
         self.after(800, self._poll)
 
+    def _apply_scale(self):
+        """UI size: Windows scaling x the user's size choice, for both pixel sizes and font points."""
+        global K
+        scale = float(self.cfg.get("ui_scale", 1.0) or 1.0)
+        K = self._dpi / 96.0 * scale
+        self.tk.call("tk", "scaling", self._dpi / 72.0 * scale)
+        self.minsize(min(px(1040), self.winfo_screenwidth() - 40), min(px(620), self.winfo_screenheight() - 80))
+
     def _dark_titlebar(self):
+        """Dark/light title bar, plus the Windows 11 glass backdrop for glass themes."""
         try:
             self.update_idletasks()
             hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            dwm = ctypes.windll.dwmapi
             val = ctypes.c_int(0 if self.cfg.get("theme") == "Light" else 1)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+            dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+
+            class Margins(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_int), ("r", ctypes.c_int), ("t", ctypes.c_int), ("b", ctypes.c_int)]
+
+            m = -1 if GLASS else 0  # -1: the whole window becomes glass (black pixels show the backdrop)
+            dwm.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(Margins(m, m, m, m)))
+            kind = ctypes.c_int({"acrylic": 3, "mica": 2}.get(GLASS, 1))  # DWMWA_SYSTEMBACKDROP_TYPE
+            dwm.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(kind), ctypes.sizeof(kind))
         except (AttributeError, OSError):
             pass
 
@@ -728,12 +864,14 @@ class App(tk.Tk):
                                         ("\uE72C", "Reset audio delay", self.reset_delay, False)])
             if name == "Convert":
                 self._build_convert_card(page)
+        self._build_appearance()
         self._paint_state()
 
     def _rebuild(self):
         """Re-create every widget with the new colour theme, keeping the current page."""
         page = self.current
-        apply_theme(self.cfg.get("theme", "Aurora"))
+        self._apply_scale()
+        apply_cfg_theme(self.cfg)
         for w in self.winfo_children():
             w.destroy()
         self.controls, self.pages, self.nav, self.current = {}, {}, {}, None
@@ -831,6 +969,157 @@ class App(tk.Tk):
 
     def _set(self, key, v):
         self.controls[key][1].set(v)
+
+    # ----- appearance page -----
+    def _build_appearance(self):
+        page = self._page("Appearance")
+        self._section_title(page.inner, "Theme")
+        card = Card(page.inner)
+        card.pack(fill="x", padx=px(28), pady=(0, px(6)))
+        grid = tk.Frame(card.body, bg=CARD)
+        grid.pack(anchor="w")
+        for i, name in enumerate(THEME_ORDER):
+            self._theme_tile(grid, name).grid(row=i // 3, column=i % 3, padx=(0, px(14)), pady=px(7), sticky="w")
+        note = ("Glass themes blur what is behind the window (Windows 11 Acrylic / Mica). They turn solid while "
+                "FlowFrame is in the background." if GLASS_OK else
+                "Glass effects need Windows 11 (22H2 or newer); here glass themes use a solid dark background.")
+        tk.Label(card.body, text="  " + note, font=(UI, 8), bg=CARD, fg=DIM, justify="left", anchor="w",
+                 wraplength=px(700)).pack(fill="x", pady=(px(8), 0))
+
+        self._section_title(page.inner, "Accent colour")
+        card = Card(page.inner)
+        card.pack(fill="x", padx=px(28), pady=(0, px(6)))
+        tk.Label(card.body, text="Buttons, switches, the selected page and the fps readout use this colour.",
+                 font=(UI, 9), bg=CARD, fg=DIM).pack(anchor="w", pady=(0, px(10)))
+        row = tk.Frame(card.body, bg=CARD)
+        row.pack(anchor="w")
+        cur = self.cfg.get("accent", "")
+        base = dict(GLASS=None)
+        base.update(THEMES.get(self.cfg.get("theme"), THEMES["Aurora"]))
+        self._swatch(row, base["ACC"], "Theme colour", not cur, lambda: self._set_look("accent", ""), mark="A")
+        tk.Frame(row, bg=LINE, width=1, height=px(26)).pack(side="left", padx=(px(4), px(12)))
+        for name, col in ACCENTS:
+            self._swatch(row, col, name, cur.lower() == col, lambda c=col: self._set_look("accent", c))
+        custom = cur and cur.lower() not in [c for _, c in ACCENTS]
+        self._swatch(row, cur if custom else CHIP, "Any colour…", custom, self._pick_accent, mark="+")
+        self.accent_hint = tk.Label(card.body, text=" ", font=(UI, 8), bg=CARD, fg=FAINT)
+        self.accent_hint.pack(anchor="w", pady=(px(8), 0))
+
+        self._section_title(page.inner, "Style")
+        card = Card(page.inner)
+        card.pack(fill="x", padx=px(28), pady=(0, px(6)))
+        rows = [("corners", "Corners", "Shape of cards and buttons",
+                 [("round", "Round"), ("soft", "Soft"), ("square", "Square")]),
+                ("ui_scale", "Size", "Text and controls, on top of Windows display scaling",
+                 [(0.9, "Compact"), (1.0, "Normal"), (1.1, "Large"), (1.25, "Extra large")])]
+        for i, (key, label, hint, opts) in enumerate(rows):
+            if i:
+                tk.Frame(card.body, bg=LINE, height=1).pack(fill="x", pady=px(10))
+            r = tk.Frame(card.body, bg=CARD)
+            r.pack(fill="x")
+            left = tk.Frame(r, bg=CARD, width=px(290))
+            left.pack(side="left", fill="y")
+            left.pack_propagate(False)
+            tk.Label(left, text=label, font=(UI, 10, "bold"), bg=CARD, fg=TXT, anchor="w").pack(fill="x")
+            tk.Label(left, text=hint, font=(UI, 8), bg=CARD, fg=DIM, anchor="w", justify="left",
+                     wraplength=px(270)).pack(fill="x")
+            right = tk.Frame(r, bg=CARD)
+            right.pack(side="left", fill="x", expand=True)
+            val = self.cfg.get(key, DEFAULTS[key])
+            p = Pills(right, opts, float(val) if key == "ui_scale" else val, None)
+            p.on_change = lambda k=key, w=p: self._set_look(k, w.value)
+            p.pack(anchor="w")
+            left.configure(height=max(px(44), right.winfo_reqheight()))
+        self._button_row(page, [("", "Reset appearance", self._reset_look, False)])
+
+    def _theme_tile(self, parent, name):
+        """Mini picture of FlowFrame in a theme; click to use it."""
+        t = dict(GLASS=None, EDGE="")
+        t.update(THEMES[name])
+        w, h = px(196), px(128)
+        c = tk.Canvas(parent, width=w, height=h + px(30), bg=CARD, highlightthickness=0, cursor="hand2")
+        glass = t["GLASS"] if GLASS_OK else None
+        backdrop = {"acrylic": "#4b4b5a", "mica": "#202027"}.get(glass)
+
+        def col(x):  # what a colour looks like on glass (added to the backdrop), then drawn for this window
+            if backdrop and x is not None:
+                x = "#%02x%02x%02x" % tuple(min(255, a + b) for a, b in zip(_rgb(x), _rgb(backdrop)))
+            return on_glass(x)
+
+        sel = self.cfg.get("theme", "Aurora") == name
+        r = max(px(3), int(px(12) * CORNER))
+        rrect(c, 1, 1, w - 2, h - 2, r, fill=col(t["BG"]), outline=ACC if sel else LINE, width=px(2) if sel else 1)
+        if glass:  # soft blurred blobs behind the glass
+            for (x, y, rr, cc) in ((0.25, 0.75, 0.33, "#6a5acd"), (0.8, 0.3, 0.3, "#2f8fbf")):
+                cc = mix(col(t["BG"]), cc, 0.35)
+                c.create_oval(w * x - h * rr, h * y - h * rr, w * x + h * rr, h * y + h * rr, fill=cc, outline="")
+        nav_w = int(w * 0.27)
+        c.create_rectangle(px(4), px(4), nav_w, h - px(5), fill=col(t["NAVBG"]), outline="")
+        for i in range(4):
+            y = px(26) + i * px(16)
+            if i == 0:
+                rrect(c, px(9), y - px(5), nav_w - px(5), y + px(6), px(3), fill=col(t["NAVSEL"]), outline="")
+            c.create_rectangle(px(14), y - 1, px(14) + (px(26) if i else px(30)), y + 1,
+                               fill=col(t["ACC"] if i == 0 else t["DIM"]), outline="")
+        cx0, cx1 = nav_w + px(10), w - px(10)
+        rrect(c, cx0, px(14), cx1, px(62), max(px(3), int(px(8) * CORNER)), fill=col(t["CARD"]),
+              outline=col(t.get("EDGE") or t["CARD"]))
+        for i in range(cx1 - cx0 - px(8)):
+            c.create_line(cx0 + px(4) + i, px(18), cx0 + px(4) + i + 1, px(18),
+                          fill=col(mix(t["ACC"], t["ACC2"], i / (cx1 - cx0))), width=px(3))
+        c.create_text(cx0 + px(10), px(40), text="48.0", font=(UIB, 11, "bold"), fill=col(t["ACC"]), anchor="w")
+        c.create_rectangle(cx0 + px(56), px(38), cx0 + px(100), px(41), fill=col(t["DIM"]), outline="")
+        rrect(c, cx0, px(70), cx1, px(112), max(px(3), int(px(8) * CORNER)), fill=col(t["CARD"]),
+              outline=col(t.get("EDGE") or t["CARD"]))
+        rrect(c, cx0 + px(8), px(80), cx0 + px(48), px(94), px(7), fill=col(t["ACC"]), outline="")
+        rrect(c, cx0 + px(54), px(80), cx0 + px(94), px(94), px(7), fill=col(t["CHIP"]), outline="")
+        rrect(c, cx1 - px(34), px(80), cx1 - px(10), px(94), px(7), fill=col(t["ACC"]), outline="")
+        c.create_oval(cx1 - px(22), px(82), cx1 - px(12), px(92), fill="#ffffff", outline="")
+        c.create_text(px(4), h + px(15), text=name, font=(UI, 9, "bold" if sel else "normal"),
+                      fill=TXT if sel else DIM, anchor="w")
+        if sel:
+            c.create_text(w - px(4), h + px(15), text="", font=(ICON, 10), fill=ACC, anchor="e")
+        if glass:
+            c.create_text(w - (px(22) if sel else px(4)), h + px(15), text="glass", font=(UI, 8), fill=FAINT,
+                          anchor="e")
+        c.bind("<Button-1>", lambda e: self._set_look("theme", name))
+        return c
+
+    def _swatch(self, parent, colour, name, selected, command, mark=""):
+        d = px(30)
+        c = tk.Canvas(parent, width=d + px(8), height=d + px(8), bg=CARD, highlightthickness=0, cursor="hand2")
+        c.pack(side="left", padx=(0, px(4)))
+        if selected:
+            c.create_oval(1, 1, d + px(7), d + px(7), outline=TXT, width=px(2))
+        shown = colour if colour == CHIP else on_glass(colour)
+        c.create_oval(px(4), px(4), d + px(4), d + px(4), fill=shown, outline=mix(shown, "#ffffff", 0.25))
+        if mark:
+            r, g, b = _rgb(colour)
+            c.create_text(d // 2 + px(4), d // 2 + px(4), text=mark, font=(UI, 10, "bold"),
+                          fill="#111111" if 0.299 * r + 0.587 * g + 0.114 * b > 165 else "#ffffff")
+        c.bind("<Button-1>", lambda e: command())
+        c.bind("<Enter>", lambda e: self.accent_hint.config(text=name) if hasattr(self, "accent_hint") else None)
+        c.bind("<Leave>", lambda e: self.accent_hint.config(text=" ") if hasattr(self, "accent_hint") else None)
+
+    def _pick_accent(self):
+        from tkinter import colorchooser
+        cur = self.cfg.get("accent") or ACC
+        rgb, hexcol = colorchooser.askcolor(color=cur, title="FlowFrame accent colour", parent=self)
+        if hexcol:
+            self._set_look("accent", hexcol.lower())
+
+    def _set_look(self, key, value):
+        if self.cfg.get(key) == value:
+            return
+        self.cfg[key] = value
+        self._write_cfg()
+        self.after(10, self._rebuild)
+
+    def _reset_look(self):
+        for k in ("theme", "accent", "corners", "ui_scale"):
+            self.cfg[k] = DEFAULTS[k]
+        self._write_cfg()
+        self.after(10, self._rebuild)
 
     # ----- home page -----
     def _build_home(self):
@@ -1025,11 +1314,6 @@ class App(tk.Tk):
             mpv_query("set_property", *live[key])
         if key == "autosync":
             mpv_query("script-message", "flowframe-autosync", "yes" if self.cfg["autosync"] else "no")
-        if key == "theme":
-            self.cfg["theme"] = self._get("theme")
-            self._write_cfg()
-            self.after(10, self._rebuild)
-            return
         if key == "autostart":
             try:
                 set_autostart(self.cfg["autostart"])
@@ -1176,19 +1460,43 @@ class App(tk.Tk):
 
     def _convert_worker(self, src, dst):
         env = engine_env()
-        wav = os.path.join(tempfile.gettempdir(), f"flowframe_{os.getpid()}.wav")
+        # .w64 has no 4 GB limit (a 2 h 5.1 movie is ~8 GB of float audio)
+        wav = os.path.join(tempfile.gettempdir(), f"flowframe_{os.getpid()}.w64")
         ok, err = False, ""
         try:
+            info = source_info(src)
             # audio aligned to the first video frame (engine output 1); may be absent
-            a = subprocess.run([VSPIPE, "-o", "1", "-c", "wav", "-a", f"input={src}", ENGINE, wav],
+            a = subprocess.run([VSPIPE, "-o", "1", "-c", "w64", "-a", f"input={src}", ENGINE, wav],
                                env=env, capture_output=True, creationflags=NO_WINDOW)
             has_audio = a.returncode == 0 and os.path.exists(wav) and os.path.getsize(wav) > 1000
             vsp = subprocess.Popen([VSPIPE, "-p", "-c", "y4m", "-a", f"input={src}", ENGINE, "-"], env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+            mkv = dst.lower().endswith(".mkv")
             cmd = [FFMPEG, "-y", "-v", "error", "-i", "-"]
             if has_audio:
-                cmd += ["-i", wav, "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "256k"]
-            cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(self.cfg["conv_quality"]), "-shortest", dst]
+                cmd += ["-i", wav]
+            cmd += ["-i", src, "-map", "0:v"]
+            if has_audio:
+                cmd += ["-map", "1:a", "-c:a", "aac", "-b:a", "384k" if info["channels"] > 2 else "256k"]
+            k = "2" if has_audio else "1"
+            # keep subtitles, chapters and titles of the original (MKV can hold every subtitle type)
+            cmd += ["-map_metadata", k, "-map_chapters", k]
+            if mkv and info["subs"]:
+                cmd += ["-map", k + ":s?", "-c:s", "copy"]
+            if has_audio and info["audio_lang"]:
+                cmd += ["-metadata:s:a:0", "language=" + info["audio_lang"]]
+            crf = int(self.cfg["conv_quality"])
+            if info["deep"]:  # 10-bit / HDR: HEVC Main10 plays on TVs and phones, H.264 10-bit mostly doesn't
+                cmd += ["-c:v", "libx265", "-preset", "medium", "-crf", str(crf + 2), "-pix_fmt", "yuv420p10le",
+                        "-x265-params", "log-level=error"]
+                if not mkv:
+                    cmd += ["-tag:v", "hvc1"]
+            else:
+                cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+            for opt, val in info["color"].items():  # keep HDR / colour tags
+                cmd += ["-" + opt, val]
+            # no -shortest: it would stop at the last subtitle; audio is already aligned to the video
+            cmd += ["-max_interleave_delta", "0", dst]
             ff = subprocess.Popen(cmd, stdin=vsp.stdout, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
             vsp.stdout.close()
             start, buf = time.time(), b""
