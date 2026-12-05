@@ -60,8 +60,6 @@ DEFAULTS = {
     # convert
     "conv_format": "mkv", "conv_quality": 17,
     "theme": "Aurora",
-    # which app plays videos: "flowframe" (smooth) or another player's id / "custom"
-    "player": "flowframe", "player_exe": "",
 }
 
 PROFILES = {
@@ -377,35 +375,6 @@ def default_handler(ext):
     if p.startswith("appx") or "wmp" in p or "zune" in p:
         return "Windows Media Player", False
     return prog.split("\\")[-1].split(".")[0], False
-
-
-KNOWN_PLAYERS = [  # id, name, candidate paths (first that exists wins)
-    ("vlc", "VLC", [r"%ProgramFiles%\VideoLAN\VLC\vlc.exe", r"%ProgramFiles(x86)%\VideoLAN\VLC\vlc.exe"]),
-    ("mpc-hc", "MPC-HC", [r"%ProgramFiles%\MPC-HC\mpc-hc64.exe", r"%ProgramFiles(x86)%\MPC-HC\mpc-hc.exe",
-                          r"%ProgramFiles(x86)%\K-Lite Codec Pack\MPC-HC64\mpc-hc64.exe",
-                          r"%ProgramFiles%\K-Lite Codec Pack\MPC-HC64\mpc-hc64.exe"]),
-    ("mpc-be", "MPC-BE", [r"%ProgramFiles%\MPC-BE x64\mpc-be64.exe", r"%ProgramFiles%\MPC-BE\mpc-be64.exe",
-                          r"%ProgramFiles(x86)%\MPC-BE\mpc-be.exe"]),
-    ("potplayer", "PotPlayer", [r"%ProgramFiles%\DAUM\PotPlayer\PotPlayerMini64.exe",
-                                r"%ProgramFiles%\PotPlayer\PotPlayerMini64.exe",
-                                r"%ProgramFiles(x86)%\DAUM\PotPlayer\PotPlayerMini.exe"]),
-    ("kmplayer", "KMPlayer", [r"%ProgramFiles%\KMPlayer 64X\KMPlayer64.exe",
-                              r"%ProgramFiles(x86)%\The KMPlayer\KMPlayer.exe"]),
-    ("wmp", "Windows Media Player", [r"%ProgramFiles%\Windows Media Player\wmplayer.exe",
-                                     r"%ProgramFiles(x86)%\Windows Media Player\wmplayer.exe"]),
-]
-
-
-def find_players():
-    """[(id, name, exe)] of the video players installed on this PC."""
-    found = []
-    for pid, name, paths in KNOWN_PLAYERS:
-        for path in paths:
-            path = os.path.expandvars(path)
-            if os.path.isfile(path):
-                found.append((pid, name, path))
-                break
-    return found
 
 
 def open_default_apps_page():
@@ -751,7 +720,6 @@ class App(tk.Tk):
         for name, cards in PAGES.items():
             page = self._page(name)
             if name == "Player":
-                self._build_player_choice_card(page)
                 self._build_default_player_card(page)
             for title, rows in cards:
                 self._settings_card(page, title, rows)
@@ -947,71 +915,6 @@ class App(tk.Tk):
             c.create_rectangle(x, 0, x + w / steps + 1, h, fill=mix(ACC, ACC2, i / steps), width=0)
 
     # ----- player page: default apps -----
-    # ----- which app plays the videos -----
-    def _player_name(self):
-        pid = self.cfg.get("player", "flowframe")
-        if pid == "custom":
-            exe = self.cfg.get("player_exe", "")
-            return os.path.splitext(os.path.basename(exe))[0] or "Other app"
-        return {i: n for i, n, _ in find_players()}.get(pid, "FlowFrame")
-
-    def _external_player(self):
-        """exe of the chosen non-FlowFrame player, or None to play in FlowFrame."""
-        pid = self.cfg.get("player", "flowframe")
-        if pid == "flowframe":
-            return None
-        if pid == "custom":
-            exe = self.cfg.get("player_exe", "")
-        else:
-            exe = {i: e for i, _, e in find_players()}.get(pid, "")
-        if exe and os.path.isfile(exe):
-            return exe
-        messagebox.showwarning("FlowFrame", f"{self._player_name()} was not found, so this video will play "
-                                            "in FlowFrame. Pick another player on the Player page.")
-        return None
-
-    def _build_player_choice_card(self, page):
-        self._section_title(page.inner, "Play videos in")
-        card = Card(page.inner)
-        card.pack(fill="x", padx=px(28), pady=(0, px(6)))
-        tk.Label(card.body, text="Videos you open (files, Stremio, the Open button) start in this player.",
-                 font=(UI, 9), bg=CARD, fg=DIM).pack(anchor="w", pady=(0, px(10)))
-        opts = [("flowframe", "FlowFrame · smooth")] + [(i, n) for i, n, _ in find_players()]
-        custom = self.cfg.get("player_exe", "")
-        opts.append(("custom", (os.path.splitext(os.path.basename(custom))[0] if custom else "Other app") + " …"))
-        self.player_pills = Pills(card.body, opts, self.cfg.get("player", "flowframe"), self._on_player_pick,
-                                  per_row=4)
-        self.player_pills.pack(anchor="w")
-        self.player_note = tk.Label(card.body, font=(UI, 9), bg=CARD, anchor="w", justify="left",
-                                    wraplength=px(640))
-        self.player_note.pack(fill="x", pady=(px(10), 0))
-        self._paint_player_note()
-
-    def _on_player_pick(self):
-        pid = self.player_pills.value
-        if pid == "custom":
-            exe = filedialog.askopenfilename(title="Choose a video player", filetypes=[("Programs", "*.exe")],
-                                             initialdir=os.environ.get("ProgramFiles", "C:\\"))
-            if not exe:  # cancelled: keep the previous choice
-                self.player_pills.set(self.cfg.get("player", "flowframe"))
-                return
-            self.cfg["player_exe"] = os.path.normpath(exe)
-            self.cfg["player"] = "custom"
-            self._write_cfg()
-            self.after(10, self._rebuild)  # refresh the pill text with the program's name
-            return
-        self.cfg["player"] = pid
-        self._write_cfg()
-        self._paint_player_note()
-
-    def _paint_player_note(self):
-        if self.cfg.get("player", "flowframe") == "flowframe":
-            self.player_note.config(fg=OK, font=(UI, 9), text="✓  Motion is smoothed, with auto A/V sync and live settings.")
-        else:
-            self.player_note.config(fg=WARN, font=(UI, 9),
-                                    text=f"⚠  Videos will play in {self._player_name()} as normal, WITHOUT "
-                                         "FlowFrame smoothing. To smooth one, use Convert, or switch back here.")
-
     def _build_default_player_card(self, page):
         self._section_title(page.inner, "Default video player")
         card = Card(page.inner)
@@ -1188,13 +1091,6 @@ class App(tk.Tk):
         path = path or filedialog.askopenfilename(title="Open video", filetypes=[
             ("Video", " ".join("*" + e for e in VIDEO_EXTS)), ("All files", "*.*")])
         if not path:
-            return
-        exe = self._external_player()
-        if exe:  # user chose another player on the Player page
-            try:
-                subprocess.Popen([exe, path], cwd=os.path.dirname(exe))
-            except OSError as e:
-                messagebox.showerror("FlowFrame", f"Could not start {self._player_name()}:\n{e}")
             return
         if not os.path.exists(MPV):
             messagebox.showerror("FlowFrame", f"Player not found:\n{MPV}")
