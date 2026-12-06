@@ -1,8 +1,8 @@
-; FlowFrame installer (Inno Setup 6). Build with installer\build.ps1, which first makes build\dist\FlowFrame.
+﻿; FlowFrame installer (Inno Setup 6). Build with installer\build.ps1, which first makes build\dist\FlowFrame.
 ; Installs per user (no admin needed) into %LOCALAPPDATA%\Programs\FlowFrame, like most modern apps.
 
 #define AppName "FlowFrame"
-#define AppVersion "1.1.0"
+#define AppVersion "1.1.4"
 #define AppExe "FlowFrame.exe"
 
 [Setup]

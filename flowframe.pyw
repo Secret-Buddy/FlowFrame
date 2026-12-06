@@ -4,6 +4,8 @@ Control centre with live playback stats, profiles, player settings, default-play
 tray icon, single-instance file hand-off and file conversion.
 """
 import json
+import queue
+import math
 import os
 import re
 import socket
@@ -178,7 +180,7 @@ PAGE_SUB = {
     "Player": "Default player, playback and languages",
     "Audio & Sync": "Lip-sync stays locked automatically",
     "Convert": "Save a smooth high-fps copy of a video",
-    "Appearance": "Themes, glass effects, colours and size",
+    "Appearance": "Themes, colours and size",
 }
 
 # colour themes
@@ -208,24 +210,34 @@ THEMES = {
 # Pure black pixels show the glass; every other colour is ADDED on top of it, so these palettes are dark on
 # purpose (#12102a on glass looks like a frosted violet card). EDGE draws the thin light rim of glass cards.
 THEMES.update({
-    "Glass Aurora": dict(GLASS="acrylic", BG="#000000", NAVBG="#000000", CARD="#120f2a", CHIP="#251f4d",
-                         LINE="#2a2552", TXT="#ffffff", DIM="#e6e0ff", FAINT="#bcb4e2", ACC="#6a35e8",
-                         ACC2="#c0266f", ACC_FG="#ffffff", NAVSEL="#221c4c", NAVHOV="#130f2c", SWCARD="#17123a",
-                         OFF="#3c3566", OK="#2fbf86", WARN="#d99a12", BAD="#d84a62", EDGE="#2f2960"),
-    "Glass Ocean": dict(GLASS="acrylic", BG="#000000", NAVBG="#000000", CARD="#081a2e", CHIP="#12304f",
-                        LINE="#153255", TXT="#ffffff", DIM="#dcefff", FAINT="#a9c6e6", ACC="#1667d9",
-                        ACC2="#06899f", ACC_FG="#ffffff", NAVSEL="#0f2c50", NAVHOV="#0a1c33", SWCARD="#0c2240",
-                        OFF="#2c4a6e", OK="#1fb57c", WARN="#d99a12", BAD="#d84a62", EDGE="#1a3d66"),
-    "Mica": dict(GLASS="mica", BG="#000000", NAVBG="#000000", CARD="#17171f", CHIP="#2a2a36", LINE="#2a2a34",
-                 TXT="#ffffff", DIM="#c9c9d6", FAINT="#8f8fa0", ACC="#14b8a6", ACC2="#6366f1", ACC_FG="#ffffff",
-                 NAVSEL="#262632", NAVHOV="#18181f", SWCARD="#1d1d27", OFF="#45455a",
-                 OK="#34d399", WARN="#fbbf24", BAD="#fb7185", EDGE="#30303e"),
+    # These three were Windows 11 Acrylic/Mica glass themes. The system backdrop made the options unreadable on
+    # some PCs (it depends on the GPU driver, battery saver and transparency settings), so they are now solid
+    # palettes in the colours the glass used to show.
+    "Glass Aurora": dict(BG="#26223a", NAVBG="#201c31", CARD="#352f52", CHIP="#463f6c", LINE="#433c66", TXT="#ffffff",
+                         DIM="#ded8f5", FAINT="#aaa2cc", ACC="#a77bff", ACC2="#f0589a", ACC_FG="#ffffff",
+                         NAVSEL="#463e70", NAVHOV="#2c2744", SWCARD="#342d58", OFF="#5c5586",
+                         OK="#34d399", WARN="#fbbf24", BAD="#fb7185", EDGE="#544b82"),
+    "Glass Ocean": dict(BG="#1c2836", NAVBG="#18222e", CARD="#2a3c52", CHIP="#38506e", LINE="#364c6a", TXT="#ffffff",
+                        DIM="#d6e7f8", FAINT="#9fb5cd", ACC="#4aa3ff", ACC2="#22c8de", ACC_FG="#ffffff",
+                        NAVSEL="#375173", NAVHOV="#223042", SWCARD="#2a405e", OFF="#4e6788",
+                        OK="#34d399", WARN="#fbbf24", BAD="#f87171", EDGE="#46618a"),
+    "Mica": dict(BG="#1e1e25", NAVBG="#19191f", CARD="#2a2a33", CHIP="#3a3a46", LINE="#35353f", TXT="#ffffff",
+                 DIM="#cfcfda", FAINT="#9a9aab", ACC="#2dd4bf", ACC2="#818cf8", ACC_FG="#04201c",
+                 NAVSEL="#383843", NAVHOV="#24242b", SWCARD="#2c2c36", OFF="#4d4d5c",
+                 OK="#34d399", WARN="#fbbf24", BAD="#fb7185", EDGE="#3c3c48"),
     "Midnight": dict(BG="#000000", NAVBG="#07070a", CARD="#0f0f14", CHIP="#1c1c24", LINE="#1c1c24", TXT="#f5f5f7",
                      DIM="#a1a1aa", FAINT="#63636e", ACC="#f59e0b", ACC2="#ef4444", ACC_FG="#1a1000",
                      NAVSEL="#17171e", NAVHOV="#101015", SWCARD="#121218", OFF="#3f3f46",
                      OK="#22c55e", WARN="#facc15", BAD="#f87171", EDGE="#1f1f27"),
+    # iOS-style dark: solid (no Acrylic, which froze the app on some PCs), true-black base with graphite
+    # grouped cards, system blue, green switches, extra-round corners and a light top sheen on cards
+    "iOS Dark": dict(BG="#000000", NAVBG="#0b0b0d", CARD="#1c1c1e", CHIP="#2c2c2e", LINE="#2c2c2e",
+                     TXT="#ffffff", DIM="#c7c7cc", FAINT="#8e8e93", ACC="#0a84ff", ACC2="#bf5af2",
+                     ACC_FG="#ffffff", NAVSEL="#2c2c2e", NAVHOV="#161618", SWCARD="#1c1c1e", OFF="#3a3a3c",
+                     OK="#30d158", WARN="#ff9f0a", BAD="#ff453a", EDGE="#3a3a3c",
+                     SWON="#30d158", ROUND=1.35, SHEEN="#48484a"),
 })
-THEME_ORDER = ["Aurora", "Glass Aurora", "Glass Ocean", "Mica", "Teal", "Sunset", "Ocean", "Midnight", "Light"]
+THEME_ORDER = ["Aurora", "iOS Dark", "Glass Aurora", "Glass Ocean", "Mica", "Teal", "Sunset", "Ocean", "Midnight", "Light"]
 # accent presets: (name, colour)
 ACCENTS = [("Violet", "#8b5cf6"), ("Pink", "#ec4899"), ("Red", "#ef4444"), ("Orange", "#f97316"),
            ("Gold", "#f59e0b"), ("Lime", "#84cc16"), ("Green", "#22c55e"), ("Teal", "#14b8a6"),
@@ -233,7 +245,7 @@ ACCENTS = [("Violet", "#8b5cf6"), ("Pink", "#ec4899"), ("Red", "#ef4444"), ("Ora
 CORNERS = {"round": 1.0, "soft": 0.5, "square": 0.15}
 
 BG = NAVBG = CARD = CHIP = LINE = TXT = DIM = FAINT = ACC = ACC2 = ACC_FG = NAVSEL = NAVHOV = SWCARD = OFF = ""
-OK = WARN = BAD = EDGE = ""
+OK = WARN = BAD = EDGE = SWON = SHEEN = ""
 GLASS = None
 CORNER = 1.0
 
@@ -252,18 +264,18 @@ def _hue_shift(c, deg):
 
 def apply_theme(name, accent="", corners="round"):
     """Set the module colour globals from a theme, an optional custom accent and the corner style."""
-    t = dict(GLASS=None, EDGE="")
+    t = dict(GLASS=None, EDGE="", SWON="", SHEEN="", ROUND=1.0)
     t.update(THEMES.get(name, THEMES["Aurora"]))
     if accent:
         acc = accent
         if t["GLASS"]:  # glass adds the backdrop's light, so a darker accent ends up the chosen colour
             acc = mix(acc, "#000000", 0.30)
         r, g, b = _rgb(acc)
-        t.update(ACC=acc, ACC2=_hue_shift(acc, 42),
+        t.update(ACC=acc, ACC2=_hue_shift(acc, 42), SWON="",
                  ACC_FG="#ffffff" if t["GLASS"] or 0.299 * r + 0.587 * g + 0.114 * b < 170 else "#111111")
     if t["GLASS"] and not GLASS_OK:  # Windows 10 / old Windows 11: no backdrop, use a solid dark window
         t.update(GLASS=None, BG=mix(t["CARD"], "#000000", 0.45), NAVBG=mix(t["CARD"], "#000000", 0.25))
-    t["CORNER"] = CORNERS.get(corners, 1.0)
+    t["CORNER"] = CORNERS.get(corners, 1.0) * t.pop("ROUND")
     globals().update(t)
 
 
@@ -281,7 +293,12 @@ def on_glass(c):
     return "#%02x%02x%02x" % tuple(max(0, a - b) for a, b in zip(_rgb(c), back))
 
 
+RENAMED_THEMES = {"iOS Glass": "iOS Dark"}  # removed themes -> their replacement
+
+
 def apply_cfg_theme(cfg):
+    if cfg.get("theme") in RENAMED_THEMES:
+        cfg["theme"] = RENAMED_THEMES[cfg["theme"]]
     apply_theme(cfg.get("theme", "Aurora"), cfg.get("accent", ""), cfg.get("corners", "round"))
 UI, UIB, ICON = "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe Fluent Icons"
 K = 1.0  # display scale, set by App
@@ -583,6 +600,38 @@ def screen_hz():
         return 60
 
 
+class _DwmTiming(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("cbSize", ctypes.c_uint32), ("rateRefresh", ctypes.c_uint32 * 2), ("qpcRefreshPeriod", ctypes.c_uint64),
+                ("rateCompose", ctypes.c_uint32 * 2), ("qpcVBlank", ctypes.c_uint64), ("_rest", ctypes.c_uint8 * 256)]
+
+
+_QPC_FREQ = None
+
+
+def vblank_timing():
+    """(last vblank, refresh period) in time.perf_counter() seconds from the compositor, or None."""
+    global _QPC_FREQ
+    try:
+        if _QPC_FREQ is None:
+            f = ctypes.c_int64()
+            ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(f))
+            _QPC_FREQ = f.value
+        ti = _DwmTiming()
+        ti.cbSize = ctypes.sizeof(_DwmTiming)  # 292
+        if ctypes.windll.dwmapi.DwmGetCompositionTimingInfo(None, ctypes.byref(ti)) != 0:
+            return None
+        period = ti.qpcRefreshPeriod / _QPC_FREQ
+        if not ti.qpcVBlank or not 1 / 500 <= period <= 1 / 23:
+            return None
+        return ti.qpcVBlank / _QPC_FREQ, period
+    except (AttributeError, OSError):
+        return None
+
+
+TRAIL_N, TRAIL_STEP = 8, 0.004  # hero motion streak: 8 dots, 4 ms apart
+
+
 def thumbnail(path, pos):
     """A JPEG frame of a local video near where it was left (cached), or None."""
     if not os.path.isfile(path) or not os.path.exists(FFMPEG):
@@ -679,6 +728,8 @@ class Card(tk.Canvas):
         self.delete("bg")
         rrect(self, 1, 1, w - 2, h - 2, self.radius, fill=self.fill, outline=self.outline or self.fill,
               width=(px(2) if self.outline != EDGE else 1) if self.outline else 1, tags="bg")
+        if SHEEN and self.outline == EDGE and w > 2 * self.radius:
+            self.create_line(self.radius, 2, w - self.radius, 2, fill=SHEEN, tags="bg")
         self.tag_lower("bg")
 
 
@@ -729,15 +780,44 @@ class Pills(tk.Frame):
         bg = bg or CARD
         super().__init__(master, bg=bg)
         self.options, self.on_change, self.cells, self.strict = options, on_change, {}, strict
-        row = None
-        for i, (val, text) in enumerate(options):
-            if i % per_row == 0:  # flow layout: each row packs its own pills, so widths don't leave gaps
-                row = tk.Frame(self, bg=bg)
-                row.pack(anchor="w")
-            p = Pill(row, text, lambda v=val: self.pick(v), bg=bg)
-            p.pack(side="left", padx=(0, px(6)), pady=px(3))
+        self.per_row, self._layout, self._pills = per_row, None, []
+        for val, text in options:
+            p = Pill(self, text, lambda v=val: self.pick(v), bg=bg)
+            self._pills.append(p)
             self.cells[self._k(val)] = p
+        self._flow(10 ** 6)
+        master.bind("<Configure>", lambda e: self._flow(e.width), add="+")
         self.set(value)
+
+    def _flow(self, avail):
+        """Flow layout: up to per_row pills a line, and a new line whenever the next pill would not fit
+        (so a narrow window wraps the pills instead of cutting the last one off)."""
+        gap = px(6)
+        lines, x, n = [], 0, 0
+        for p in self._pills:
+            w = p.w + gap
+            if lines and (n >= self.per_row or x + w > avail + gap):
+                x, n = 0, 0
+            if n == 0:
+                lines.append([])
+            lines[-1].append(p)
+            x += w
+            n += 1
+        layout = tuple(len(ln) for ln in lines)
+        if layout == self._layout:
+            return
+        self._layout = layout
+        vpad = px(3)
+        y, width = 0, 0
+        for ln in lines:
+            x, h = 0, 0
+            for p in ln:
+                p.place(x=x, y=y + vpad)
+                x += p.w + gap
+                h = max(h, p.h)
+            width = max(width, x)
+            y += h + 2 * vpad
+        self.configure(width=width, height=y)
 
     @staticmethod
     def _k(v):
@@ -766,7 +846,7 @@ class Switch(tk.Canvas):
     def draw(self):
         self.delete("all")
         w, h = px(50), px(28)
-        c = ACC if self.value else OFF
+        c = (SWON or ACC) if self.value else OFF
         rrect(self, 1, 1, w - 2, h - 2, h // 2, fill=c, outline=c)
         x = w - h // 2 - 1 if self.value else h // 2 + 1
         r = h // 2 - px(4)
@@ -877,6 +957,9 @@ class App(tk.Tk):
     def __init__(self):
         global K
         super().__init__()
+        self._calls = queue.SimpleQueue()  # before any widget: worker threads (thumbnails) may queue calls early
+        self._mpv_jobs = queue.SimpleQueue()  # player commands, sent in order by one worker thread
+        threading.Thread(target=self._mpv_worker, daemon=True).start()
         self._dpi = self.winfo_fpixels("1i")  # 96 = 100 %, 144 = 150 % Windows scaling
         self.cfg = load_cfg()
         self._apply_scale()
@@ -901,9 +984,41 @@ class App(tk.Tk):
         self.show_page("Home")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bind_all("<MouseWheel>", lambda e: self.pages[self.current].scroll(e))
+        self._pump_calls()
         self._start_tray()
         self._start_single_instance_server()
         self.after(800, self._poll)
+
+    def _mpv_worker(self):
+        while True:
+            job = self._mpv_jobs.get()
+            try:
+                job()
+            except Exception:  # a dead or busy player must never kill the worker
+                pass
+
+    def mpv_async(self, *cmd):
+        """Send a command to the player without blocking the UI. mpv can take seconds to answer (re-adding
+        the interpolation filter restarts VapourSynth), and waiting for it on the Tk thread froze the app."""
+        self._mpv_jobs.put(lambda: mpv_query(*cmd))
+
+    def call_soon(self, fn, *args):
+        """Run fn(*args) on the Tk thread. Safe from any thread: worker threads must never call Tk
+        themselves (not even after()), because a Tk call from a thread while the UI is rebuilding
+        (theme change) can deadlock the whole app."""
+        self._calls.put((fn, args))
+
+    def _pump_calls(self):
+        try:
+            while True:
+                fn, args = self._calls.get_nowait()
+                try:
+                    fn(*args)
+                except tk.TclError:  # its widget was rebuilt meanwhile
+                    pass
+        except queue.Empty:
+            pass
+        self.after(30, self._pump_calls)
 
     def _apply_scale(self):
         """UI size: Windows scaling x the user's size choice, for both pixel sizes and font points."""
@@ -1095,11 +1210,12 @@ class App(tk.Tk):
         grid.pack(anchor="w")
         for i, name in enumerate(THEME_ORDER):
             self._theme_tile(grid, name).grid(row=i // 3, column=i % 3, padx=(0, px(14)), pady=px(7), sticky="w")
-        note = ("Glass themes blur what is behind the window (Windows 11 Acrylic / Mica). They turn solid while "
-                "FlowFrame is in the background." if GLASS_OK else
-                "Glass effects need Windows 11 (22H2 or newer); here glass themes use a solid dark background.")
-        tk.Label(card.body, text="  " + note, font=(UI, 8), bg=CARD, fg=DIM, justify="left", anchor="w",
-                 wraplength=px(700)).pack(fill="x", pady=(px(8), 0))
+        if any(t.get("GLASS") for t in THEMES.values()):
+            note = ("Glass themes blur what is behind the window (Windows 11 Acrylic / Mica). They turn solid while "
+                    "FlowFrame is in the background." if GLASS_OK else
+                    "Glass effects need Windows 11 (22H2 or newer); here glass themes use a solid dark background.")
+            tk.Label(card.body, text="  " + note, font=(UI, 8), bg=CARD, fg=DIM, justify="left", anchor="w",
+                     wraplength=px(700)).pack(fill="x", pady=(px(8), 0))
 
         self._section_title(page.inner, "Accent colour")
         card = Card(page.inner)
@@ -1188,7 +1304,7 @@ class App(tk.Tk):
               outline=col(t.get("EDGE") or t["CARD"]))
         rrect(c, cx0 + px(8), px(80), cx0 + px(48), px(94), px(7), fill=col(t["ACC"]), outline="")
         rrect(c, cx0 + px(54), px(80), cx0 + px(94), px(94), px(7), fill=col(t["CHIP"]), outline="")
-        rrect(c, cx1 - px(34), px(80), cx1 - px(10), px(94), px(7), fill=col(t["ACC"]), outline="")
+        rrect(c, cx1 - px(34), px(80), cx1 - px(10), px(94), px(7), fill=col(t.get("SWON") or t["ACC"]), outline="")
         c.create_oval(cx1 - px(22), px(82), cx1 - px(12), px(92), fill="#ffffff", outline="")
         c.create_text(px(4), h + px(15), text=name, font=(UI, 9, "bold" if sel else "normal"),
                       fill=TXT if sel else DIM, anchor="w")
@@ -1228,13 +1344,37 @@ class App(tk.Tk):
             return
         self.cfg[key] = value
         self._write_cfg()
-        self.after(10, self._rebuild)
+        self._rebuild_when_released()
 
     def _reset_look(self):
         for k in ("theme", "accent", "corners", "ui_scale"):
             self.cfg[k] = DEFAULTS[k]
         self._write_cfg()
-        self.after(10, self._rebuild)
+        self._rebuild_when_released()
+
+    def _rebuild_when_released(self):
+        """Rebuild only after the mouse button that clicked the tile/pill is let go. Destroying the
+        clicked widget while the button is still down leaves Tk's pointer state on a dead window, and
+        from then on every click in the app is lost (the app looks frozen after changing the theme)."""
+        if getattr(self, "_rebuild_pending", False):
+            return
+        self._rebuild_pending = True
+
+        def wait():
+            try:
+                down = ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000 or                     ctypes.windll.user32.GetAsyncKeyState(0x02) & 0x8000
+            except (AttributeError, OSError):
+                down = False
+            if down:
+                self.after(25, wait)
+                return
+            self.after(60, run)  # let Tk handle the ButtonRelease first
+
+        def run():
+            self._rebuild_pending = False
+            self._rebuild()
+
+        wait()
 
     # ----- home page -----
     def _build_home(self):
@@ -1393,8 +1533,11 @@ class App(tk.Tk):
         # balls: smooth lane gets a soft trail
         if Image is not None:
             hs["ball_img"] = ImageTk.PhotoImage(pil_dot(r, "#ffffff"))
-            hs["trail_img"] = [ImageTk.PhotoImage(pil_dot(max(2, int(r * (1 - k * 0.08))), "#ffffff", 22 * (5 - k)))
-                               for k in range(1, 5)]
+            # a soft continuous streak (many faint dots close together) instead of a few separate ghosts,
+            # which read as a "sliced" ball at speed
+            hs["trail_img"] = [ImageTk.PhotoImage(pil_dot(max(2, int(r * (1 - k * 0.045))), "#ffffff",
+                                                          int(60 * (1 - k / (TRAIL_N + 1)) ** 1.5)))
+                               for k in range(1, TRAIL_N + 1)]
             hs["trail"] = [c.create_image(0, 0, image=im) for im in reversed(hs["trail_img"])]
             hs["balls"] = [c.create_image(0, 0, image=hs["ball_img"]) for _ in range(2)]
         else:
@@ -1419,7 +1562,7 @@ class App(tk.Tk):
     @staticmethod
     def _hero_pos(t):
         import math
-        period = 2.6
+        period = 3.6  # slower: at 60 Hz a faster ball jumps so far each frame that it looks broken
         return 0.5 - 0.5 * math.cos((t % period) / period * 2 * math.pi)
 
     def _hero_draw(self, t):
@@ -1438,21 +1581,33 @@ class App(tk.Tk):
                 c.coords(hs["balls"][i], x - r, cy - r, x + r, cy + r)
             if i == 1:
                 for k, item in enumerate(hs["trail"]):  # oldest first
-                    tx = x0 + (x1 - x0) * self._hero_pos(t - (4 - k) * 0.010)
+                    tx = x0 + (x1 - x0) * self._hero_pos(t - (TRAIL_N - k) * TRAIL_STEP)
                     c.coords(item, round(tx), cy if smooth else -100)
 
     def _hero_tick(self):
-        """Frame loop paced to the monitor's refresh rate. Positions come from the clock, so a late
-        timer never changes the speed; Windows' 1 ms timer resolution keeps the spacing even."""
+        """Frame loop locked to the monitor's vblanks. Each tick runs ~30% into a refresh (well clear of
+        the compositor's deadline) and draws the balls where they belong at the next vblank, so every
+        refresh gets exactly one evenly spaced step. A free-running 1/Hz timer drifts against the
+        screen and, near a vblank, puts two updates in one refresh and none in the next (a visible hitch)."""
         if not self._hero_running:
             return
         try:
-            visible = self.current == "Home" and self.state() == "normal" and self.hero_c.winfo_viewable()
+            visible = (self.current == "Home" and self.state() in ("normal", "zoomed")
+                       and self.hero_c.winfo_viewable())
         except tk.TclError:
             return
         self._timer_res(visible)
         now = time.perf_counter()
-        if visible:
+        vt = vblank_timing() if visible else None
+        if vt:
+            vb, p = vt
+            shown = vb + (math.floor((now - vb) / p) + 1) * p  # the vblank this draw will appear at (DWM may report the upcoming one)
+            if shown - now < 0.25 * p:  # too close to make it: aim for the one after
+                shown += p
+            self._hero_draw(shown - self._hero["t0"])
+            self._hero_next = shown + 0.3 * p
+            self.after(max(1, round((self._hero_next - time.perf_counter()) * 1000)), self._hero_tick)
+        elif visible:
             self._hero_draw(now - self._hero["t0"])
             step = 1.0 / self._hz
             self._hero_next += step
@@ -1596,7 +1751,7 @@ class App(tk.Tk):
             def work():
                 t = thumbnail(e["path"], pos)
                 if t:
-                    self.after(0, lambda: (state.update(thumb=t), paint()) if art.winfo_exists() else None)
+                    self.call_soon(lambda: (state.update(thumb=t), paint()) if art.winfo_exists() else None)
             threading.Thread(target=work, daemon=True).start()
         return card
 
@@ -1786,9 +1941,9 @@ class App(tk.Tk):
                 "ontop": ("ontop", self.cfg["ontop"]),
                 "sub_on": ("sub-visibility", self.cfg["sub_on"])}
         if key in live:
-            mpv_query("set_property", *live[key])
+            self.mpv_async("set_property", *live[key])
         if key == "autosync":
-            mpv_query("script-message", "flowframe-autosync", "yes" if self.cfg["autosync"] else "no")
+            self.mpv_async("script-message", "flowframe-autosync", "yes" if self.cfg["autosync"] else "no")
         if key == "autostart":
             try:
                 set_autostart(self.cfg["autostart"])
@@ -1820,13 +1975,13 @@ class App(tk.Tk):
     def _reload_player(self):
         if self._player_running():
             # same filter string would be ignored by mpv, so remove and re-add to re-read settings
-            mpv_query("vf", "remove", "@ff")
-            mpv_query("vf", "add", vf_string())
-            mpv_query("show-text", "FlowFrame: " + ("ON · " + self.cfg["profile"] if self.cfg["enabled"] else "OFF"),
+            self.mpv_async("vf", "remove", "@ff")
+            self.mpv_async("vf", "add", vf_string())
+            self.mpv_async("show-text", "FlowFrame: " + ("ON · " + self.cfg["profile"] if self.cfg["enabled"] else "OFF"),
                       1500)
 
     def resync(self):
-        mpv_query("script-message", "flowframe-resync")
+        self.mpv_async("script-message", "flowframe-resync")
 
     def reset_delay(self):
         self._set("audio_delay", 0)
@@ -1857,7 +2012,7 @@ class App(tk.Tk):
             return
         self.save()
         if self._player_running():
-            mpv_query("loadfile", path)
+            self.mpv_async("loadfile", path)
             return
         self.mpv_proc = subprocess.Popen([MPV, path] + self._mpv_args(), env=engine_env())
 
@@ -1872,6 +2027,13 @@ class App(tk.Tk):
                 ("path", "path"), ("pos", "time-pos"), ("dur", "duration"))}
 
         def done(d):
+            try:
+                show(d)
+            except tk.TclError:  # the page was rebuilt (theme change) while we were asking mpv
+                pass
+            self.after(1000, self._poll)
+
+        def show(d):
             self._track(d)
             if d is None:
                 self.now_lbl.config(text="Nothing playing — open a video or play one from Stremio")
@@ -1898,9 +2060,8 @@ class App(tk.Tk):
                 self.chip["drop"].config(text=f"{d['drop'] or 0} dropped", fg=WARN if d["drop"] else TXT)
                 self.chip["res"].config(text=f"{d['w']}×{d['h']}" if d["w"] else "—")
                 self.chip["prof"].config(text=self.cfg.get("profile", ""))
-            self.after(1000, self._poll)
 
-        threading.Thread(target=lambda: self.after(0, done, work()), daemon=True).start()
+        threading.Thread(target=lambda: self.call_soon(done, work()), daemon=True).start()
 
     def _track(self, d):
         """Keep the Continue watching list up to date from the running player."""
@@ -2006,7 +2167,7 @@ class App(tk.Tk):
                     n, total = int(m[-1][0]), int(m[-1][1])
                     el = time.time() - start
                     eta = el / n * (total - n) if n else 0
-                    self.after(0, self._set_progress, n / total,
+                    self.call_soon(self._set_progress, n / total,
                                f"{n:,} / {total:,} frames  ·  {n / el if el else 0:.0f} fps  ·  ~{eta:.0f} s left")
             err = ff.stderr.read().decode(errors="replace")[-300:]
             ok = ff.wait() == 0 and vsp.wait() == 0
@@ -2017,7 +2178,7 @@ class App(tk.Tk):
                 os.remove(wav)
         self.converting = False
         self.last_output = dst if ok else None
-        self.after(0, self._convert_done, ok, dst, err)
+        self.call_soon(self._convert_done, ok, dst, err)
 
     def _convert_done(self, ok, dst, err):
         self._set_progress(1.0 if ok else 0.0, ("Done — saved " + os.path.basename(dst)) if ok
@@ -2038,7 +2199,7 @@ class App(tk.Tk):
         M = pystray.MenuItem
 
         def ui(fn):
-            return lambda icon, item: self.after(0, fn)
+            return lambda icon, item: self.call_soon(fn)
 
         prof_items = [M(p, ui(lambda p=p: self.pick_profile(p)), checked=lambda item, p=p: self.cfg["profile"] == p,
                         radio=True) for p in PROFILES]
@@ -2086,7 +2247,7 @@ class App(tk.Tk):
                     conn, _ = srv.accept()
                     with conn:
                         data = conn.makefile("rb").readline().decode("utf-8", "replace").strip()
-                    self.after(0, lambda d=data: self.play(d) if d and os.path.exists(d) else self.show())
+                    self.call_soon(lambda d=data: self.play(d) if d and os.path.exists(d) else self.show())
                 except OSError:
                     return
 
