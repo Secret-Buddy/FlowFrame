@@ -2,7 +2,7 @@
 ; Installs per user (no admin needed) into %LOCALAPPDATA%\Programs\FlowFrame, like most modern apps.
 
 #define AppName "FlowFrame"
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define AppExe "FlowFrame.exe"
 
 [Setup]

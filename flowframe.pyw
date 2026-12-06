@@ -17,8 +17,11 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
 
 try:
+    from PIL import Image, ImageDraw, ImageTk
+except ImportError:  # pictures are optional (plain cards without them)
+    Image = ImageDraw = ImageTk = None
+try:
     import pystray
-    from PIL import Image, ImageDraw
 except ImportError:  # tray icon is optional
     pystray = None
 
@@ -518,6 +521,116 @@ def hand_to_running_app(path):
         return False
 
 
+# ---------------- continue watching ----------------
+HIST_PATH = os.path.join(CFG_DIR, "history.json")
+THUMB_DIR = os.path.join(CFG_DIR, "thumbs")
+
+
+def load_hist():
+    try:
+        with open(HIST_PATH, encoding="utf-8") as f:
+            h = json.load(f)
+        return [e for e in h if isinstance(e, dict) and e.get("path")]
+    except (OSError, ValueError):
+        return []
+
+
+def save_hist(h):
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(HIST_PATH, "w", encoding="utf-8") as f:
+            json.dump(h[:12], f, indent=1)
+    except OSError:
+        pass
+
+
+def remember(h, path, title, pos, dur):
+    """Move a video to the front of the list; finished or barely-started videos leave it."""
+    old = next((e for e in h if e["path"] == path), None)
+    h[:] = [e for e in h if e["path"] != path]
+    if pos >= 15 and not (dur and pos > dur - 30):
+        h.insert(0, dict(path=path, title=pretty_title(title or (old or {}).get("title") or os.path.basename(path)),
+                         pos=pos, dur=dur or 0, at=time.time()))
+
+
+def pretty_title(t):
+    """'Big.Test.Movie.2024.1080p.mkv' -> 'Big Test Movie (2024)'; episodes keep their SxxEyy."""
+    t = re.sub(r"\.(mkv|mp4|avi|mov|webm|m4v|ts|m2ts|wmv|flv|mpg|mpeg)$", "", (t or "").strip(), flags=re.I)
+    if " " not in t:
+        t = re.sub(r"[._]+", " ", t)
+    ep = re.match(r"^(.*?\bS\d{1,2}E\d{1,3})\b", t, re.I)
+    if ep:
+        return ep.group(1).strip()
+    m = re.match(r"^(.+?)[\s(\[]+((?:19|20)\d{2})\b", t)
+    if m:
+        return f"{m.group(1).strip(' -')} ({m.group(2)})"
+    return re.split(r"\s(?:2160p|1080p|720p|480p|4k|web|bluray|hdr|x26[45])\b", t, flags=re.I)[0].strip() or t
+
+
+def source_kind(path):
+    if re.match(r"^https?://", path or ""):
+        return "STREMIO" if re.match(r"^https?://[^/]*:(11470|12470)/", path) else "STREAM"
+    return "ON THIS PC"
+
+
+def screen_hz():
+    try:
+        hdc = ctypes.windll.user32.GetDC(0)
+        hz = ctypes.windll.gdi32.GetDeviceCaps(hdc, 116)  # VREFRESH
+        ctypes.windll.user32.ReleaseDC(0, hdc)
+        return hz if 24 <= hz <= 500 else 60
+    except (AttributeError, OSError):
+        return 60
+
+
+def thumbnail(path, pos):
+    """A JPEG frame of a local video near where it was left (cached), or None."""
+    if not os.path.isfile(path) or not os.path.exists(FFMPEG):
+        return None
+    import hashlib
+    os.makedirs(THUMB_DIR, exist_ok=True)
+    out = os.path.join(THUMB_DIR, hashlib.md5(f"{path}|{int(pos // 60)}".encode("utf-8")).hexdigest() + ".jpg")
+    if not os.path.exists(out):
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(max(0, pos - 2)), "-i", path, "-frames:v", "1",
+                        "-vf", "scale=480:-2", out], creationflags=NO_WINDOW, timeout=20)
+    return out if os.path.exists(out) else None
+
+
+def pil_rounded(img, radius, outer):
+    """img (RGB) with antialiased rounded corners over a plain `outer` colour."""
+    ss = 3
+    w, h = img.size
+    mask = Image.new("L", (w * ss, h * ss), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius * ss, fill=255)
+    mask = mask.resize((w, h), Image.LANCZOS)
+    base = Image.new("RGB", (w, h), outer)
+    base.paste(img, (0, 0), mask)
+    return base
+
+
+def pil_gradient(w, h, c1, c2):
+    """Diagonal (top-left -> bottom-right) gradient."""
+    n = 64
+    g = Image.new("L", (n, n))
+    g.putdata([int((x + y) * 255 / (2 * n - 2)) for y in range(n) for x in range(n)])
+    g = g.resize((w, h), Image.BILINEAR)
+    return Image.composite(Image.new("RGB", (w, h), c2), Image.new("RGB", (w, h), c1), g)
+
+
+def pil_dot(r, color, alpha=255):
+    ss = 4
+    im = Image.new("RGBA", (r * 2 * ss, r * 2 * ss), (0, 0, 0, 0))
+    ImageDraw.Draw(im).ellipse((0, 0, r * 2 * ss - 1, r * 2 * ss - 1), fill=tuple(_rgb(color)) + (alpha,))
+    return im.resize((r * 2, r * 2), Image.LANCZOS)
+
+
+def pil_pill(w, h, rgba):
+    ss = 4
+    im = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    ImageDraw.Draw(im).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), h * ss // 2, fill=rgba)
+    return im.resize((w, h), Image.LANCZOS)
+
+
 # ---------------- drawing helpers & widgets ----------------
 def rrect(c, x1, y1, x2, y2, r, **kw):
     """Rounded rectangle with true circular corners."""
@@ -612,10 +725,10 @@ class Pill(tk.Canvas):
 class Pills(tk.Frame):
     """Option picker made of rounded pills (one selected)."""
 
-    def __init__(self, master, options, value, on_change, bg=None, per_row=5):
+    def __init__(self, master, options, value, on_change, bg=None, per_row=5, strict=True):
         bg = bg or CARD
         super().__init__(master, bg=bg)
-        self.options, self.on_change, self.cells = options, on_change, {}
+        self.options, self.on_change, self.cells, self.strict = options, on_change, {}, strict
         row = None
         for i, (val, text) in enumerate(options):
             if i % per_row == 0:  # flow layout: each row packs its own pills, so widths don't leave gaps
@@ -631,7 +744,7 @@ class Pills(tk.Frame):
         return f"{type(v).__name__}:{v}"
 
     def set(self, value):
-        if self._k(value) not in self.cells:
+        if self._k(value) not in self.cells and self.strict:
             value = self.options[0][0]
         self.value = value
         for k, p in self.cells.items():
@@ -776,6 +889,8 @@ class App(tk.Tk):
         self.tray = None
         self.converting = False
         self.current = None
+        self.hist = load_hist()  # continue watching
+        self._now, self._hist_tick = None, 0
         self._icon_img = make_icon_image()
         if self._icon_img is not None:
             from PIL import ImageTk
@@ -1124,6 +1239,18 @@ class App(tk.Tk):
     # ----- home page -----
     def _build_home(self):
         page = self._page("Home")
+        self.quick = {}
+
+        # (1) hero with the motion demo + (3) quick settings, side by side
+        band = tk.Frame(page.inner, bg=BG)
+        band.pack(fill="x", padx=px(28))
+        band.columnconfigure(0, weight=11, uniform="band")
+        band.columnconfigure(1, weight=9, uniform="band")
+        self._build_hero(band).grid(row=0, column=0, sticky="nsew", padx=(0, px(8)))
+        self._build_quick(band).grid(row=0, column=1, sticky="new", padx=(px(8), 0))
+
+        # live stats of what is playing
+        self._section_title(page.inner, "Now playing")
         hero = Card(page.inner, radius=20, pad=0)
         hero.pack(fill="x", padx=px(28))
         strip = tk.Canvas(hero.body, height=px(6), bg=CARD, highlightthickness=0)
@@ -1163,6 +1290,12 @@ class App(tk.Tk):
                                 ("\uE8AB", "Convert a file", lambda: self.show_page("Convert"), False),
                                 ("\uE895", "Re-sync", self.resync, False)])
 
+        # (2) continue watching, or (5) a friendly start when there is nothing yet
+        self._section_title(page.inner, "Continue watching")
+        self.cont = tk.Frame(page.inner, bg=BG)
+        self.cont.pack(fill="x", padx=px(28))
+        self._fill_continue()
+
         self._section_title(page.inner, "Profile")
         grid = tk.Frame(page.inner, bg=BG)
         grid.pack(fill="x", padx=px(28))
@@ -1195,6 +1328,346 @@ class App(tk.Tk):
             tk.Label(r, text=keys, font=(UI, 9, "bold"), bg=CHIP, fg=TXT, padx=px(10), pady=px(3)).pack(side="left")
             tk.Label(r, text=what, font=(UI, 9), bg=CARD, fg=DIM).pack(side="left", padx=px(12))
         self._paint_profile(self.cfg.get("profile", "Balanced"))
+
+    # (1) hero: "Every frame, smoother." and two balls - one moving like 24 fps film, one like FlowFrame
+    def _build_hero(self, parent):
+        c = tk.Canvas(parent, bg=BG, highlightthickness=0, height=px(262))
+        self.hero_c = c
+        for a in ("hero_sub", "hero_lane2"):
+            self.__dict__.pop(a, None)
+        self._hero = dict(size=None, t0=time.perf_counter(), imgs=[], balls=None)
+        c.bind("<Configure>", lambda e: self._hero_layout(e.width, e.height))
+        if not getattr(self, "_hero_running", False):
+            self._hero_running = True
+            self._hz = screen_hz()
+            self._hero_next = time.perf_counter()
+            self.after(50, self._hero_tick)
+        return c
+
+    def _hero_colors(self):
+        return on_glass(mix(ACC, "#000000", 0.15)), on_glass(mix(ACC2, "#000000", 0.30))
+
+    def _hero_layout(self, w, h):
+        if w < 50 or h < 50 or self._hero["size"] == (w, h):
+            return
+        self._hero["size"] = (w, h)
+        c = self.hero_c
+        c.delete("all")
+        hs = self._hero
+        hs["imgs"] = []
+        rad = max(px(3), int(px(22) * CORNER))
+        c1, c2 = self._hero_colors()
+        if Image is not None:
+            bg = pil_rounded(pil_gradient(w, h, c1, c2), rad, on_glass(BG) if not GLASS else "#000000")
+            hs["imgs"].append(ImageTk.PhotoImage(bg))
+            c.create_image(0, 0, image=hs["imgs"][-1], anchor="nw")
+        else:
+            rrect(c, 0, 0, w - 1, h - 1, rad, fill=c1, outline=c1)
+        pad = px(24)
+        c.create_text(pad, pad, text="MOTION INTERPOLATION", font=(UI, 8, "bold"), fill="#e8e0ff", anchor="nw")
+        c.create_text(pad, pad + px(20), text="Every frame, smoother.", font=(UIB, 20, "bold"), fill="#ffffff",
+                      anchor="nw")
+        self.hero_sub = c.create_text(pad, pad + px(62), text="", font=(UI, 9), fill="#f4efff", anchor="nw")
+        self._hero_summary()
+
+        # lanes
+        top = pad + px(98)
+        lane_h = (h - top - px(16)) / 2
+        label_w = px(128)
+        r = px(9)
+        hs["lanes"] = []
+        for i, text in enumerate(("24 fps film", "FlowFrame")):
+            cy = int(top + lane_h * i + lane_h / 2)
+            f = tkfont.Font(family=UI, size=9, weight="bold")
+            pw, ph = f.measure(text) + px(22), px(26)
+            if Image is not None:
+                hs["imgs"].append(ImageTk.PhotoImage(pil_pill(pw, ph, (0, 0, 0, 60))))
+                c.create_image(pad, cy, image=hs["imgs"][-1], anchor="w")
+                tw, th = w - pad - (pad + label_w), px(4)
+                hs["imgs"].append(ImageTk.PhotoImage(pil_pill(max(th, tw), th, (255, 255, 255, 50))))
+                c.create_image(pad + label_w, cy, image=hs["imgs"][-1], anchor="w")
+            lbl = c.create_text(pad + px(11), cy, text=text, font=f, fill="#ffffff", anchor="w")
+            if i == 1:
+                self.hero_lane2 = lbl
+            hs["lanes"].append((cy, pad + label_w + r, w - pad - r))
+        # balls: smooth lane gets a soft trail
+        if Image is not None:
+            hs["ball_img"] = ImageTk.PhotoImage(pil_dot(r, "#ffffff"))
+            hs["trail_img"] = [ImageTk.PhotoImage(pil_dot(max(2, int(r * (1 - k * 0.08))), "#ffffff", 22 * (5 - k)))
+                               for k in range(1, 5)]
+            hs["trail"] = [c.create_image(0, 0, image=im) for im in reversed(hs["trail_img"])]
+            hs["balls"] = [c.create_image(0, 0, image=hs["ball_img"]) for _ in range(2)]
+        else:
+            hs["trail"] = []
+            hs["balls"] = [c.create_oval(0, 0, 2 * r, 2 * r, fill="#ffffff", outline="") for _ in range(2)]
+        hs["r"] = r
+        self._hero_draw(time.perf_counter() - hs["t0"])
+
+    def _hero_summary(self):
+        if not hasattr(self, "hero_sub"):
+            return
+        c = self.cfg
+        on = c.get("enabled", True)
+        t = {"x2": "2× frames", "x2.5": "2.5× frames", "x3": "3× frames", "x4": "4× frames", "screen": f"{self._hz} fps",
+             "custom": f"{c.get('custom_fps', 60):g} fps"}.get(str(c.get("target")), f"{c.get('target')} fps")
+        text = (f"{t} on this {self._hz} Hz screen  ·  {c.get('profile', 'Balanced')} profile" if on
+                else "Interpolation is off — videos play at their own frame rate")
+        self.hero_c.itemconfigure(self.hero_sub, text=text)
+        if hasattr(self, "hero_lane2"):
+            self.hero_c.itemconfigure(self.hero_lane2, text="FlowFrame" if on else "Interpolation off")
+
+    @staticmethod
+    def _hero_pos(t):
+        import math
+        period = 2.6
+        return 0.5 - 0.5 * math.cos((t % period) / period * 2 * math.pi)
+
+    def _hero_draw(self, t):
+        hs = self._hero
+        if not hs.get("balls"):
+            return
+        c, r = self.hero_c, hs["r"]
+        smooth = self.cfg.get("enabled", True)
+        for i, (cy, x0, x1) in enumerate(hs["lanes"]):
+            film = i == 0 or not smooth
+            shown = int((t + 0.001) * 24) / 24 if film else t
+            x = x0 + (x1 - x0) * self._hero_pos(shown)
+            if Image is not None:
+                c.coords(hs["balls"][i], round(x), cy)
+            else:
+                c.coords(hs["balls"][i], x - r, cy - r, x + r, cy + r)
+            if i == 1:
+                for k, item in enumerate(hs["trail"]):  # oldest first
+                    tx = x0 + (x1 - x0) * self._hero_pos(t - (4 - k) * 0.010)
+                    c.coords(item, round(tx), cy if smooth else -100)
+
+    def _hero_tick(self):
+        """Frame loop paced to the monitor's refresh rate. Positions come from the clock, so a late
+        timer never changes the speed; Windows' 1 ms timer resolution keeps the spacing even."""
+        if not self._hero_running:
+            return
+        try:
+            visible = self.current == "Home" and self.state() == "normal" and self.hero_c.winfo_viewable()
+        except tk.TclError:
+            return
+        self._timer_res(visible)
+        now = time.perf_counter()
+        if visible:
+            self._hero_draw(now - self._hero["t0"])
+            step = 1.0 / self._hz
+            self._hero_next += step
+            if self._hero_next < now:  # fell behind (window was busy): start the rhythm again
+                self._hero_next = now + step
+            self.after(max(1, int((self._hero_next - time.perf_counter()) * 1000)), self._hero_tick)
+        else:
+            self._hero_next = now
+            self.after(200, self._hero_tick)
+
+    def _timer_res(self, fine):
+        if fine == getattr(self, "_fine_timer", False):
+            return
+        self._fine_timer = fine
+        try:
+            (ctypes.windll.winmm.timeBeginPeriod if fine else ctypes.windll.winmm.timeEndPeriod)(1)
+        except (AttributeError, OSError):
+            pass
+
+    # (3) quick settings
+    def _build_quick(self, parent):
+        card = Card(parent, radius=22, pad=22)
+        b = card.body
+        tk.Label(b, text="Quick settings", font=(UIB, 12, "bold"), bg=CARD, fg=TXT).pack(anchor="w")
+
+        def row(label, key, options, on_pick=None):
+            tk.Label(b, text=label, font=(UI, 9), bg=CARD, fg=DIM).pack(anchor="w", pady=(px(12), px(4)))
+            pills = Pills(b, options, self.cfg.get(key), lambda: (on_pick or self._quick_pick)(key, pills.value),
+                          per_row=6, strict=False)
+            pills.pack(anchor="w")
+            self.quick[key] = pills
+
+        row("Target frame rate", "target", [("x2", "x2"), ("x2.5", "x2.5"), ("60", "60 fps"), ("screen", "Screen")])
+        row("Quality profile", "profile", [(n, n) for n in PROFILES], lambda k, v: self.pick_profile(v))
+        row("Audio sync", "video_sync", [("display-resample", "Smooth"), ("audio", "Classic")])
+        return card
+
+    def _quick_pick(self, key, value):
+        if key in self.controls:
+            self._set(key, value)
+        self.cfg[key] = value
+        self._changed(key)
+
+    def _sync_quick(self):
+        for key, pills in getattr(self, "quick", {}).items():
+            pills.set(self.cfg.get(key))
+        if hasattr(self, "hero_c"):
+            self._hero_summary()
+
+    # (2) continue watching
+    def _fill_continue(self):
+        for w in self.cont.winfo_children():
+            w.destroy()
+        self._cont_imgs = []
+        if not self.hist:
+            self._empty_state(self.cont)
+            return
+        grid = tk.Frame(self.cont, bg=BG)
+        grid.pack(fill="x")
+        for i in range(4):
+            grid.columnconfigure(i, weight=1, uniform="cw")
+        for i, e in enumerate(self.hist[:4]):
+            self._recent_card(grid, e).grid(row=0, column=i, sticky="new",
+                                            padx=(0 if i == 0 else px(6), 0 if i == 3 else px(6)))
+
+    def _recent_card(self, parent, e):
+        card = Card(parent, pad=8, radius=18)
+        b = card.body
+        art = tk.Canvas(b, height=px(132), bg=CARD, highlightthickness=0, cursor="hand2")
+        art.pack(fill="x")
+        title = tk.Label(b, text=e["title"], font=(UI, 10, "bold"), bg=CARD, fg=TXT, anchor="w")
+        title.pack(fill="x", padx=px(4), pady=(px(8), 0))
+        dur, pos = e.get("dur") or 0, e.get("pos") or 0
+        left = f"{max(1, int((dur - pos) // 60))} min left" if dur else f"at {int(pos // 60)}:{int(pos % 60):02d}"
+        sub = tk.Label(b, text=left, font=(UI, 9), bg=CARD, fg=DIM, anchor="w")
+        sub.pack(fill="x", padx=px(4), pady=(0, px(4)))
+        state = dict(size=None, thumb=None)
+
+        def paint(w=None):
+            w = w or art.winfo_width()
+            h = px(132)
+            if w < 20:
+                return
+            state["size"] = w
+            art.delete("all")
+            rad = max(px(3), int(px(13) * CORNER))
+            if Image is not None:
+                if state["thumb"]:
+                    try:
+                        im = Image.open(state["thumb"]).convert("RGB")
+                        s = max(w / im.width, h / im.height)
+                        im = im.resize((max(w, int(im.width * s)), max(h, int(im.height * s))), Image.LANCZOS)
+                        im = im.crop(((im.width - w) // 2, (im.height - h) // 2, (im.width - w) // 2 + w,
+                                      (im.height - h) // 2 + h))
+                    except OSError:
+                        im = None
+                else:
+                    im = None
+                if im is None:
+                    im = pil_gradient(w, h, on_glass(mix(ACC, CARD, 0.45)), on_glass(mix(ACC2, CARD, 0.6)))
+                if dur:  # progress bar along the bottom
+                    d = ImageDraw.Draw(im)
+                    bh = px(4)
+                    d.rectangle((0, h - bh, w, h), fill=(0, 0, 0))
+                    fw = int(w * min(1.0, pos / dur))
+                    for x in range(fw):
+                        d.line((x, h - bh, x, h), fill=tuple(_rgb(mix(ACC, ACC2, x / max(1, w)))))
+                im = pil_rounded(im, rad, on_glass(CARD))
+                tkimg = ImageTk.PhotoImage(im)
+                self._cont_imgs.append(tkimg)
+                art.create_image(0, 0, image=tkimg, anchor="nw")
+                if not state["thumb"]:
+                    art.create_text(w - px(14), h - px(10), text=self._initials(e["title"]), anchor="se",
+                                    font=(UIB, 28, "bold"), fill=on_glass(mix(mix(ACC, ACC2, 0.7), "#ffffff", 0.25)))
+                pl = ImageTk.PhotoImage(pil_dot(px(22), "#000000", 110))
+                self._cont_imgs.append(pl)
+                art.create_image(w // 2, h // 2, image=pl)
+            else:
+                rrect(art, 0, 0, w - 1, h - 1, rad, fill=ACC, outline=ACC)
+            art.create_text(w // 2 + px(2), h // 2, text="\uE768", font=(ICON, 14), fill="#ffffff")
+            kind = source_kind(e["path"])
+            f = tkfont.Font(family=UI, size=7, weight="bold")
+            bw = f.measure(kind) + px(14)
+            rrect(art, px(8), px(8), px(8) + bw, px(8) + px(20), px(5), fill="#000000", outline="#000000")
+            art.create_text(px(8) + bw // 2, px(18), text=kind, font=f, fill="#ffffff")
+
+        art.bind("<Configure>", lambda ev: paint(ev.width) if ev.width != state["size"] else None)
+        play = lambda ev=None: self.play(e["path"])
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Play", command=play)
+        menu.add_command(label="Remove from Continue watching", command=lambda: self._forget(e["path"]))
+        for w in (card, b, art, title, sub):
+            w.bind("<Button-1>", play)
+            w.bind("<Button-3>", lambda ev: menu.tk_popup(ev.x_root, ev.y_root))
+            w.configure(cursor="hand2")
+        for w in (card, b, title, sub, art):
+            w.bind("<Enter>", lambda ev: card.set_outline(ACC), add="+")
+            w.bind("<Leave>", lambda ev: card.set_outline(None), add="+")
+
+        if Image is not None and os.path.isfile(e["path"]):
+            def work():
+                t = thumbnail(e["path"], pos)
+                if t:
+                    self.after(0, lambda: (state.update(thumb=t), paint()) if art.winfo_exists() else None)
+            threading.Thread(target=work, daemon=True).start()
+        return card
+
+    @staticmethod
+    def _initials(title):
+        words = [w for w in re.split(r"[\s._\-]+", title or "") if w and w[0].isalnum()]
+        return "".join(w[0].upper() for w in words[:2]) or "▶"
+
+    def _forget(self, path):
+        self.hist[:] = [e for e in self.hist if e["path"] != path]
+        save_hist(self.hist)
+        self._fill_continue()
+
+    # (5) empty state: how to get started
+    def _empty_state(self, parent):
+        card = Card(parent, radius=22, pad=26)
+        card.pack(fill="x")
+        b = card.body
+        top = tk.Frame(b, bg=CARD)
+        top.pack(fill="x")
+        size = px(76)
+        circ = tk.Canvas(top, width=size, height=size, bg=CARD, highlightthickness=0)
+        circ.pack(side="left", anchor="n")
+        if Image is not None:
+            ss = 4
+            m = Image.new("L", (size * ss, size * ss), 0)
+            ImageDraw.Draw(m).ellipse((0, 0, size * ss - 1, size * ss - 1), fill=255)
+            m = m.resize((size, size), Image.LANCZOS)
+            base = Image.new("RGB", (size, size), on_glass(CARD))
+            base.paste(pil_gradient(size, size, on_glass(ACC), on_glass(ACC2)), (0, 0), m)
+            self._cont_imgs.append(ImageTk.PhotoImage(base))
+            circ.create_image(0, 0, image=self._cont_imgs[-1], anchor="nw")
+        else:
+            circ.create_oval(0, 0, size, size, fill=ACC, outline="")
+        circ.create_text(size // 2, size // 2, text="\uE8B2", font=(ICON, 22), fill="#ffffff")
+        txt = tk.Frame(top, bg=CARD)
+        txt.pack(side="left", fill="x", expand=True, padx=(px(20), 0))
+        tk.Label(txt, text="Nothing to continue yet", font=(UIB, 14, "bold"), bg=CARD, fg=TXT).pack(anchor="w")
+        tk.Label(txt, text="Videos you start show up here, so you can pick up right where you stopped.",
+                 font=(UI, 10), bg=CARD, fg=DIM).pack(anchor="w", pady=(px(2), px(12)))
+        btns = tk.Frame(txt, bg=CARD)
+        btns.pack(anchor="w")
+        Pill(btns, "Open & play video", self.play, bg=CARD, primary=True, icon="\uE768", font_size=10, padx=18,
+             pady=9).pack(side="left")
+        Pill(btns, "Set up for Stremio", lambda: self.show_page("Player"), bg=CARD, icon="\uE713", font_size=10,
+             padx=16, pady=9).pack(side="left", padx=px(10))
+
+        tk.Frame(b, bg=LINE, height=1).pack(fill="x", pady=(px(22), px(16)))
+        tk.Label(b, text="Watch Stremio with smooth motion", font=(UI, 11, "bold"), bg=CARD, fg=TXT).pack(anchor="w")
+        steps = tk.Frame(b, bg=CARD)
+        steps.pack(fill="x", pady=(px(10), 0))
+        for i, (head, note) in enumerate((
+                ("Make FlowFrame the default", "Player page → Make FlowFrame the default (.m3u)"),
+                ("Pick the M3U playlist player", "Stremio → Settings → Player → external player"),
+                ("Play any movie", "It opens here, smooth and in sync"))):
+            steps.columnconfigure(i, weight=1, uniform="st")
+            st = tk.Frame(steps, bg=CHIP, padx=px(12), pady=px(12))
+            st.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else px(5), 0 if i == 2 else px(5)))
+            dot = tk.Canvas(st, width=px(30), height=px(30), bg=CHIP, highlightthickness=0)
+            dot.pack(side="left", anchor="n")
+            if Image is not None:
+                self._cont_imgs.append(ImageTk.PhotoImage(pil_dot(px(15), mix(ACC, ACC2, i / 2))))
+                dot.create_image(px(15), px(15), image=self._cont_imgs[-1])
+            else:
+                dot.create_oval(0, 0, px(30), px(30), fill=ACC, outline="")
+            dot.create_text(px(15), px(15), text=str(i + 1), font=(UI, 10, "bold"), fill="#ffffff")
+            t = tk.Frame(st, bg=CHIP)
+            t.pack(side="left", fill="x", expand=True, padx=(px(10), 0))
+            tk.Label(t, text=head, font=(UI, 9, "bold"), bg=CHIP, fg=TXT, anchor="w").pack(fill="x")
+            tk.Label(t, text=note, font=(UI, 8), bg=CHIP, fg=DIM, anchor="w", justify="left",
+                     wraplength=px(210)).pack(fill="x")
 
     def _gradient(self, c, w, h):
         c.delete("all")
@@ -1284,6 +1757,7 @@ class App(tk.Tk):
             c.set_outline(ACC if p == name else None)
         self.custom_note.config(text="Custom settings — pick a profile to reset" if name == "Custom" else "")
         self.cfg["profile"] = name
+        self._sync_quick()
 
     def pick_profile(self, name):
         for k, v in PROFILES.get(name, {}).items():
@@ -1296,6 +1770,7 @@ class App(tk.Tk):
         self.cfg["enabled"] = self.switch.value
         self._paint_state()
         self.save(reload_engine=True)
+        self._sync_quick()
 
     def _paint_state(self):
         on = self.cfg["enabled"]
@@ -1320,6 +1795,7 @@ class App(tk.Tk):
             except OSError as e:
                 messagebox.showerror("FlowFrame", f"Could not change Windows startup:\n{e}")
         self.save(reload_engine=key in ENGINE_KEYS)
+        self._sync_quick()
 
     def _write_cfg(self):
         os.makedirs(CFG_DIR, exist_ok=True)
@@ -1392,9 +1868,11 @@ class App(tk.Tk):
             return {k: mpv_query("get_property", p, timeout=0.8) for k, p in (
                 ("src", "container-fps"), ("out", "estimated-vf-fps"), ("sync", "avsync"),
                 ("drop", "frame-drop-count"), ("vf", "vf"), ("title", "media-title"),
-                ("w", "video-params/w"), ("h", "video-params/h"), ("pause", "pause"))}
+                ("w", "video-params/w"), ("h", "video-params/h"), ("pause", "pause"),
+                ("path", "path"), ("pos", "time-pos"), ("dur", "duration"))}
 
         def done(d):
+            self._track(d)
             if d is None:
                 self.now_lbl.config(text="Nothing playing — open a video or play one from Stremio")
                 self.badge.config(text="")
@@ -1423,6 +1901,24 @@ class App(tk.Tk):
             self.after(1000, self._poll)
 
         threading.Thread(target=lambda: self.after(0, done, work()), daemon=True).start()
+
+    def _track(self, d):
+        """Keep the Continue watching list up to date from the running player."""
+        now = None
+        if d and d.get("path") and isinstance(d.get("pos"), (int, float)):
+            now = (d["path"], d.get("title") or "", float(d["pos"]),
+                   float(d["dur"]) if isinstance(d.get("dur"), (int, float)) else 0.0)
+        prev = self._now
+        if prev and (now is None or now[0] != prev[0]):  # stopped, or another video started
+            remember(self.hist, *prev)
+            save_hist(self.hist)
+            self._fill_continue()
+        self._now = now
+        self._hist_tick += 1
+        if now and self._hist_tick % 10 == 0:  # also save while playing, in case of a crash
+            h = [dict(e) for e in self.hist]
+            remember(h, *now)
+            save_hist(h)
 
     # ----- conversion -----
     def _set_progress(self, frac, text):
@@ -1597,6 +2093,10 @@ class App(tk.Tk):
         threading.Thread(target=loop, daemon=True).start()
 
     def quit_app(self):
+        if self._now:
+            remember(self.hist, *self._now)
+            save_hist(self.hist)
+        self._timer_res(False)
         if self.tray:
             self.tray.stop()
         self.destroy()
