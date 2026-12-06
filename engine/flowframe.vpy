@@ -35,8 +35,45 @@ DEFAULTS = {
     "rife_model": "rife-v4.6_ensembleFalse",
     "rife_gpu": 0,
     "rife_gpu_threads": 2,
-    "auto_4k": True,              # lighter motion settings for >1600p sources during playback
+    "auto_4k": True,              # playback: lower the size, then the settings, when the CPU can't keep up
+    "processing": "auto",         # auto | cpu | hybrid (GPU decode + CPU interpolation) | gpu (RIFE on the GPU)
 }
+GPU_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), "gpu.json")  # GPU speed test result, written by the app
+HEADROOM = 1.25  # live RIFE must run this much faster than the output frame rate
+
+# Live MVTools budget. Measured on a 16-thread laptop CPU (Core Ultra 7 255H), 10-bit HEVC, hardware decode:
+# the Balanced profile makes about 250 output frames/s per megapixel of frame. Other settings cost more or less.
+MV_RATE = 250.0
+MV_HEADROOM = 1.45   # decoding, display and the rest of the PC need the remaining time
+MIN_MP = 0.9         # below about 720p, lighter settings look better than an even smaller picture
+
+
+def mv_cost(cfg):
+    """Relative CPU cost of the MVTools settings (Balanced = 1)."""
+    pel = {1: 0.55, 2: 1.0}.get(int(cfg["pel"]), 1.67)
+    bs = int(cfg["blksize"])
+    blk = 0.45 if bs >= 32 else 1.0 if bs >= 16 else 1.87
+    sp = 1 + 0.05 * max(0, int(cfg["searchparam"]) - 2)
+    return pel * blk * sp * (1.0 if cfg["refine"] else 0.8) * (1.0 if cfg["mode"] == "flow" else 0.85)
+
+
+def mv_budget(cfg, w, h, dst):
+    """For live playback: settings and frame height that keep MVTools real-time on this PC.
+    Returns (lighter settings or {}, max height or 0)."""
+    rate = MV_RATE * (os.cpu_count() or 8) / 16.0
+    need = float(dst) * MV_HEADROOM
+    area = w * h / 1e6
+    lighter = {}
+    for step in ({}, {"pel": min(int(cfg["pel"]), 2), "blksize": max(int(cfg["blksize"]), 16)},
+                 {"pel": 1, "blksize": 32, "search": 4, "searchparam": 2, "refine": False,
+                  "mode": "block_mask" if cfg["mode"] == "flow" else cfg["mode"]}):
+        lighter.update(step)
+        allowed = rate / mv_cost(dict(cfg, **lighter)) / need  # megapixels it can do in time
+        if allowed >= area:
+            return lighter, 0
+        if allowed >= MIN_MP:
+            break
+    return lighter, int(h * math.sqrt(allowed / area)) // 8 * 8
 
 MASK_ML = {"off": 100000.0, "weakest": 250.0, "weak": 160.0, "average": 100.0, "strong": 65.0, "strongest": 35.0}
 SCD = {"low": (600, 180), "normal": (400, 130), "high": (250, 90)}
@@ -61,6 +98,50 @@ def load_settings():
     except (OSError, ValueError):
         pass
     return cfg
+
+
+def load_gpu():
+    """The app's GPU speed test: best gpu_id/threads and output pixels per second for each RIFE model."""
+    try:
+        with open(GPU_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def rife_available(cfg):
+    return hasattr(core, "rife") and os.path.isdir(os.path.join(ENGINE_DIR, "rife-models", str(cfg["rife_model"])))
+
+
+def rife_speed(cfg, gpu):
+    """Output pixels/second RIFE managed in the speed test for this model (None = not tested)."""
+    if not gpu:
+        return None
+    return (gpu.get("pps") or {}).get(str(cfg["rife_model"]))
+
+
+def pick_engine(cfg, clip, dst, live):
+    """Which interpolator runs, and the largest frame height RIFE may use (0 = full size)."""
+    proc = cfg.get("processing", "auto")
+    if proc in ("cpu", "hybrid") or not rife_available(cfg):
+        return "mvtools", 0
+    gpu = load_gpu()
+    if gpu:
+        cfg["rife_gpu"], cfg["rife_gpu_threads"] = int(gpu.get("gpu_id", 0)), int(gpu.get("threads", 2))
+    if not live:  # converting: no time limit, full size
+        return ("rife" if proc == "gpu" or cfg["engine"] == "rife" else "mvtools"), 0
+    pps = rife_speed(cfg, gpu)
+    need = float(dst) * HEADROOM
+    full = clip.width * clip.height
+    if proc == "auto":  # RIFE only when this GPU keeps the whole frame real-time, else MVTools on the CPU
+        return ("rife", 0) if pps and pps >= need * full else ("mvtools", 0)
+    # GPU only: the biggest size this GPU can interpolate in real time (not tested yet: a safe 540p)
+    if not pps:
+        return "rife", 540
+    if pps >= need * full:
+        return "rife", 0
+    h = int(math.sqrt(pps / need * clip.height / clip.width)) // 8 * 8
+    return "rife", max(h, 240)
 
 
 def target_fps(src, cfg, display):
@@ -101,16 +182,20 @@ def interp_rife(clip, src, dst, cfg):
     factor = (dst / src).limit_denominator(100)
     yuv_fmt = clip.format
     # scene-change tags (_SceneChangePrev/_SceneChangeNext) so RIFE doesn't morph across cuts
+    # detected on a quarter-size copy, so the CPU does almost nothing in GPU mode
     thscd1, thscd2 = SCD.get(cfg["scene_change"], SCD["normal"])
-    sup = core.mv.Super(clip, pel=1, levels=0)
-    vec = core.mv.Analyse(sup, isb=True, blksize=32, overlap=0, search=4)
-    clip = core.mv.SCDetection(clip, vec, thscd1=thscd1, thscd2=thscd2)
-    use_sc = True
+    small = clip
+    if clip.width > 640:
+        small = core.resize.Bilinear(clip, clip.width // 4 // 2 * 2, clip.height // 4 // 2 * 2)
+    sup = core.mv.Super(small, pel=1, levels=0)
+    vec = core.mv.Analyse(sup, isb=True, blksize=16 if small is not clip else 32, overlap=0, search=4)
+    tagged = core.mv.SCDetection(small, vec, thscd1=thscd1, thscd2=thscd2)
+    clip = core.std.CopyFrameProps(clip, tagged, props=["_SceneChangePrev", "_SceneChangeNext"])
     rgb = core.resize.Bicubic(clip, format=vs.RGBS, matrix_in_s="709")
     model_dir = os.path.join(ENGINE_DIR, "rife-models", str(cfg["rife_model"]))
     out = core.rife.RIFE(rgb, model_path=model_dir, factor_num=factor.numerator,
                          factor_den=factor.denominator, gpu_id=int(cfg["rife_gpu"]),
-                         gpu_thread=int(cfg["rife_gpu_threads"]), sc=use_sc)
+                         gpu_thread=int(cfg["rife_gpu_threads"]), sc=True, uhd=clip.height > 1600)
     out = core.resize.Bicubic(out, format=yuv_fmt.id, matrix_s="709")
     return core.std.AssumeFPS(out, fpsnum=dst.numerator, fpsden=dst.denominator)
 
@@ -229,20 +314,34 @@ def process(clip, src_fps, display=None, live=False):
     dst = target_fps(src, cfg, display)
     if dst <= src * Fraction(105, 100):
         return clip
-    if live and cfg.get("auto_4k", True) and clip.height > 1600 and cfg["engine"] == "mvtools":
-        # 4K: full profile is ~25 fps on this CPU; these settings keep ~100 fps (2x headroom) at full resolution
-        cfg.update(pel=1, blksize=32, overlap=8, search=4, refine=False,
-                   mode="block_mask" if cfg["mode"] == "flow" else cfg["mode"])
+    engine, rife_h = pick_engine(cfg, clip, dst, live)
     orig = clip
     clip = core.std.AssumeFPS(clip, fpsnum=src.numerator, fpsden=src.denominator)
     if clip.format.color_family not in (vs.YUV, vs.GRAY):
         clip = core.resize.Bicubic(clip, format=vs.YUV420P8, matrix_s="709")
     h = int(cfg["downscale"])
+    if engine == "rife" and rife_h:
+        h = min(h, rife_h) if h else rife_h
+    lighter = {}
+    if live and engine == "mvtools" and cfg.get("auto_4k", True):
+        ch = min(h, clip.height) if h else clip.height
+        lighter, fit_h = mv_budget(cfg, clip.width * ch / clip.height, ch, dst)
+        cfg.update(lighter)
+        if "blksize" in lighter:
+            cfg["overlap"] = min(int(cfg["overlap"]), int(cfg["blksize"]) // 2)
+        if fit_h:
+            h = fit_h
     if h and clip.height > h:
         w = int(round(clip.width * h / clip.height / 2)) * 2
         clip = core.resize.Bicubic(clip, w, h)
-    # RIFE on this GPU is far below real-time, so live playback uses MVTools unless forced
-    if cfg["engine"] == "rife" and hasattr(core, "rife") and (not live or cfg.get("rife_live")):
+    if live:  # what playback is really using, for the app (and tests) to show
+        try:
+            with open(os.path.join(os.path.dirname(SETTINGS_PATH), "live_engine.json"), "w", encoding="utf-8") as f:
+                json.dump({"engine": engine, "height": clip.height, "source_height": orig.height,
+                           "processing": cfg.get("processing", "auto"), "lighter": bool(lighter)}, f)
+        except OSError:
+            pass
+    if engine == "rife":
         out = interp_rife(clip, src, dst, cfg)
     else:
         out = interp_mvtools(clip, dst, cfg)

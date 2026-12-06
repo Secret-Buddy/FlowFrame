@@ -33,6 +33,7 @@ RUNTIME = os.path.join(APP_DIR, "runtime")
 ENGINE = os.path.join(APP_DIR, "engine", "flowframe.vpy")
 INPUT_CONF = os.path.join(APP_DIR, "engine", "input.conf")
 AUTOSYNC = os.path.join(APP_DIR, "engine", "autosync.lua")
+STATS_LUA = os.path.join(APP_DIR, "engine", "stats.lua")
 MPV = os.path.join(RUNTIME, "mpv.exe")
 VSDIR = os.path.join(RUNTIME, "Lib", "site-packages", "vapoursynth")
 VSPIPE = os.path.join(VSDIR, "vspipe.exe")
@@ -61,7 +62,7 @@ DEFAULTS = {
     "downscale": 0, "threads": 0, "rife_model": "rife-v4.6_ensembleFalse", "rife_gpu": 0, "rife_gpu_threads": 2,
     "profile": "Balanced", "auto_4k": True, "audio_delay": 0, "video_sync": "display-resample", "tray": True,
     # player
-    "fullscreen": False, "ontop": False, "resume": True, "hwdec": "auto-copy", "alang": "", "slang": "",
+    "fullscreen": False, "ontop": False, "resume": True, "hwdec": "auto-copy", "processing": "auto", "stats": False, "alang": "", "slang": "",
     "sub_on": True, "autostart": False, "autosync": True,
     # convert
     "conv_format": "mkv", "conv_quality": 17,
@@ -120,11 +121,15 @@ PAGES = {
         ]),
     ],
     "Performance": [
+        ("CPU / GPU", [
+            ("processing", "Processing on", "Which chip decodes the video and makes the new frames",
+             [("auto", "Auto"), ("cpu", "CPU only"), ("hybrid", "CPU + GPU"), ("gpu", "GPU only")]),
+        ]),
         ("Processing", [
             ("downscale", "Decrease frame size", "Process at lower resolution for speed",
-             [(0, "Off"), (1080, "1080p"), (720, "720p"), (576, "576p")]),
-            ("auto_4k", "4K videos", "Lighter settings keep 4K at full speed",
-             [(True, "Auto lighter settings"), (False, "Use profile as-is")]),
+             [(0, "Off"), (1440, "1440p (2K)"), (1080, "1080p"), (720, "720p"), (576, "576p")]),
+            ("auto_4k", "Keep playback smooth", "When the CPU can't keep up (4K, Maximum), lower the size or settings a little",
+             [(True, "Auto"), (False, "Use profile as-is")]),
             ("threads", "Processing threads", "Auto uses every core",
              [(0, "Auto"), (4, "4"), (8, "8"), (12, "12"), (16, "16")]),
         ]),
@@ -134,8 +139,8 @@ PAGES = {
             ("fullscreen", "Start in fullscreen", "Videos open fullscreen", ON_OFF),
             ("ontop", "Always on top", "Player stays above other windows", ON_OFF),
             ("resume", "Resume where I stopped", "Remembers the position of each video", ON_OFF),
-            ("hwdec", "Hardware decoding", "GPU decodes the video, CPU interpolates",
-             [("auto-copy", "Auto"), ("no", "Off")]),
+            ("stats", "Stats on video", "Frame rate, dropped frames and audio/video delay over the video. "
+                      "The Stats button on the video and on Home also switch it", ON_OFF),
         ]),
         ("Languages & subtitles", [
             ("alang", "Preferred audio language", "e.g. hin,eng  (blank = file default)", "text"),
@@ -158,7 +163,7 @@ PAGES = {
     ],
     "Convert": [
         ("Output", [
-            ("engine", "Engine", "RIFE AI is best quality but slow on this GPU",
+            ("engine", "Engine", "Used when CPU / GPU is Auto (Performance page); GPU only always uses RIFE",
              [("mvtools", "MVTools (fast)"), ("rife", "RIFE AI (best)")]),
             ("rife_model", "RIFE model", "Newer = better, slower",
              [("rife-v4.6_ensembleFalse", "4.6 fast"), ("rife-v4.18_ensembleFalse", "4.18"),
@@ -170,7 +175,94 @@ PAGES = {
     ],
 }
 ENGINE_KEYS = PROFILE_KEYS | {"enabled", "target", "custom_fps", "max_source_fps", "truemotion", "scene_change",
-                              "auto_4k", "threads", "overlap"}
+                              "auto_4k", "threads", "overlap", "processing", "rife_model"}
+PROCESSING_HELP = {
+    "auto": "GPU decodes. Playback uses RIFE AI on the GPU when it can do the full picture in real time, "
+            "otherwise MVTools on the CPU. Convert uses the engine picked on the Convert page.",
+    "cpu": "The CPU decodes and interpolates (MVTools). For PCs with a weak or busy GPU.",
+    "hybrid": "The GPU decodes, the CPU interpolates (MVTools). Light and smooth on most PCs.",
+    "gpu": "The GPU decodes and interpolates with RIFE AI. Playback uses the biggest picture your GPU "
+           "keeps real-time (full size on a strong GPU); Convert always uses full size.",
+}
+GPU_PATH = os.path.join(CFG_DIR, "gpu.json")
+GPU_BENCH = os.path.join(APP_DIR, "engine", "gpubench.vpy")
+BENCH_W, BENCH_H = 960, 540
+
+
+def load_gpu():
+    try:
+        with open(GPU_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def run_gpu_test(model, status=lambda text: None):
+    """Time RIFE x2 on every Vulkan GPU, keep the fastest GPU and thread count, and store output pixels/second
+    for this model in gpu.json (the engine sizes GPU playback from it). Returns the saved data or None."""
+    def one(gpu, threads, frames=48):
+        try:
+            r = subprocess.run([VSPIPE, "-p", "-a", f"gpu={gpu}", "-a", f"threads={threads}", "-a", f"model={model}",
+                                "-a", f"width={BENCH_W}", "-a", f"height={BENCH_H}", "-a", f"frames={frames}",
+                                GPU_BENCH, "."], env=engine_env(), capture_output=True, creationflags=NO_WINDOW,
+                               timeout=180)
+        except (OSError, subprocess.TimeoutExpired):
+            return None, {}
+        err = r.stderr.decode("utf-8", "replace")
+        names = {int(i): n.strip() for i, n in re.findall(r"^\[(\d+) (.+?)\]\s+queueC", err, re.M)}
+        m = re.search(r"Output \d+ frames in ([\d.]+) seconds \(([\d.]+) fps\)", err)
+        if not m:
+            return None, names
+        fps, secs = float(m.group(2)), float(m.group(1))
+        if secs < 1.5 and frames < 400:  # a fast GPU: time a longer run so start-up cost doesn't count
+            return one(gpu, threads, frames * 6)
+        return fps, names
+
+    status("Testing GPU 1…")
+    fps, names = one(0, 2)
+    if fps is None:
+        return None
+    results = {0: fps}
+    for gid in sorted(i for i in names if i):
+        status(f"Testing GPU {gid + 1} of {len(names)}…")
+        f, _ = one(gid, 2)
+        if f:
+            results[gid] = f
+    best = max(results, key=results.get)
+    threads, top = 2, results[best]
+    for t in (3, 4):
+        status(f"Tuning {names.get(best, 'GPU')}…")
+        f, _ = one(best, t)
+        if f and f > top * 1.05:
+            threads, top = t, f
+    data = load_gpu() or {}
+    name = re.sub(r"\((R|TM)\)", "", names.get(best, "GPU")).replace("  ", " ").strip()
+    if data.get("name") != name:
+        data["pps"] = {}
+    data.update(name=name, gpu_id=best, threads=threads, gpus=[names.get(i, f"GPU {i}") for i in sorted(names)])
+    data.setdefault("pps", {})[model] = top * BENCH_W * BENCH_H
+    os.makedirs(CFG_DIR, exist_ok=True)
+    with open(GPU_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    return data
+
+
+def gpu_summary(cfg, data):
+    """One line about what the GPU can do in real time with the current RIFE model."""
+    if not data:
+        return "GPU not tested yet"
+    pps = (data.get("pps") or {}).get(cfg.get("rife_model"))
+    if not pps:
+        return f"{data.get('name', 'GPU')} · this RIFE model not tested yet"
+    out_fps = 48.0  # a 24 fps film doubled
+    h = int(math.sqrt(pps / (out_fps * 1.25) * 9 / 16))
+    if h >= 2160:
+        size = "4K"
+    elif h >= 1080:
+        size = f"{h // 10 * 10}p (full HD and above)"
+    else:
+        size = f"about {h // 10 * 10}p"
+    return f"{data.get('name', 'GPU')} · RIFE AI real-time up to {size} at 48 fps"
 NAV = [("Home", "\uE80F"), ("Interpolation", "\uE714"), ("Performance", "\uE9D9"), ("Player", "\uE768"),
        ("Audio & Sync", "\uE767"), ("Convert", "\uE8AB"), ("Appearance", "\uE790")]
 PAGE_SUB = {
@@ -501,7 +593,18 @@ def default_handler(ext):
             continue
     p = prog.lower()
     if "flowframe" in p:
-        return "FlowFrame", True
+        # a choice can outlive the app it names (e.g. an old FlowFrame copy that was removed): then Windows
+        # quietly opens some other player, so only count it when that handler still has an open command
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, prog + r"\shell\open\command") as k:
+                cmd = winreg.QueryValueEx(k, "")[0]
+            exe = re.match(r'\s*"([^"]+)"|\s*(\S+)', cmd)
+            exe = exe and (exe.group(1) or exe.group(2))
+            if exe and os.path.exists(os.path.expandvars(exe)):
+                return "FlowFrame", True
+        except OSError:
+            pass
+        return "Old FlowFrame (removed) - pick again", False
     if not prog:
         return "Not set", False
     if "vlc" in p:
@@ -566,22 +669,107 @@ def remember(h, path, title, pos, dur):
     old = next((e for e in h if e["path"] == path), None)
     h[:] = [e for e in h if e["path"] != path]
     if pos >= 15 and not (dur and pos > dur - 30):
-        h.insert(0, dict(path=path, title=pretty_title(title or (old or {}).get("title") or os.path.basename(path)),
-                         pos=pos, dur=dur or 0, at=time.time()))
+        title = best_title(title, (old or {}).get("title"), name_in_url(path)) or "Stremio video"
+        h.insert(0, dict(path=path, title=title, pos=pos, dur=dur or 0, at=time.time()))
+
+
+VIDEO_EXT = r"\.(mkv|mp4|avi|mov|webm|m4v|ts|m2ts|wmv|flv|mpg|mpeg)$"
+# words that start the release part of a file name: the title is what comes before them
+RELEASE_TAG = (r"\b(2160p|1080p|720p|576p|480p|360p|4k|uhd|imax|web[ .-]?dl|webrip|web|blu[ .-]?ray|bdrip|brrip|remux|"
+               r"hdr10\+?|hdr|dv|dovi|sdr|10[ .-]?bit|x26[45]|h[ .]?26[45]|hevc|avc|hindi|english|dual[ .-]?audio|"
+               r"multi|org|ddp?\d?|aac|dts|atmos|esubs?|msubs?|proper|repack|extended|unrated|remastered|hdrip|hdtv|"
+               r"amzn|nf|dsnp|hmax|cam|hdcam|complete|season)\b")
+JUNK_TITLE = re.compile(r"downloaded from|visit|support|encoded by|www\.|\.(com|to|tv|net|org|in|me)\b|t\.me|telegram|"
+                        r"^[0-9a-f_-]{12,}$|^(index|playlist|master|video|stream|download|file|slate|chapter \d+)$", re.I)
+
+
+def _tidy(t):
+    """Trim spaces, separators and brackets left open at either end: 'The Office (US) (' -> 'The Office (US)'."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    t = re.sub(r"\s+", " ", t.replace("_", " ")).strip(" -.~|:")
+    while t:
+        if t[-1] in pairs or t[0] in pairs.values():
+            t = t[:-1] if t[-1] in pairs else t[1:]
+        elif t[-1] in pairs.values() and t.count(t[-1]) > t.count({v: k for k, v in pairs.items()}[t[-1]]):
+            t = t[:-1]
+        elif t[0] in pairs and t.count(t[0]) > t.count(pairs[t[0]]):
+            t = t[1:]
+        else:
+            break
+        t = t.strip(" -.~|:")
+    return t
+
+
+def parse_title(t):
+    """Name of the movie, or 'Show S02 E05' for an episode, from a file name or title. None if it has none."""
+    t = re.sub(VIDEO_EXT, "", (t or "").strip(), flags=re.I)
+    t = re.sub(r"^\s*(\[[^\]]*\]|\([^)]*\.(com|to|tv|net|org|in)[^)]*\)|(www\.)?[\w-]+\.(com|to|tv|net|org|in)\s*-)\s*", "", t, flags=re.I)
+    t = re.sub(r"^@\S+\s*", "", t)
+    if " " not in t.strip() or t.count(".") > 2:  # dots between words, but keep "5.1" etc.
+        t = re.sub(r"(\b\d)\.(\d\b)", r"\1<dot>\2", t).replace(".", " ").replace("<dot>", ".")
+    t = _tidy(t)
+    if not t or JUNK_TITLE.search(t) and not re.search(r"\bS\d{1,2}\s*E\d{1,3}\b|(19|20)\d{2}", t, re.I):
+        return None
+    ep = (re.search(r"\bS(\d{1,2})[\s.-]*E[Pp]?(\d{1,3})\b", t, re.I) or re.search(r"\b(\d{1,2})x(\d{2,3})\b", t)
+          or re.search(r"\bSeason\s*(\d{1,2})\W*Episode\s*(\d{1,3})\b", t, re.I))
+    if ep:
+        show = re.sub(r"[\s(\[]*\b(19|20)\d{2}\b[)\]]?\s*$", "", t[:ep.start()])  # "Show (2008) S01E01" -> "Show"
+        show = _tidy(re.split(RELEASE_TAG, show, flags=re.I)[0])
+        if show:
+            return f"{show} S{int(ep.group(1)):02d} E{int(ep.group(2)):02d}"
+        return None
+    tag = re.search(RELEASE_TAG, t, re.I)
+    head = t[:tag.start()] if tag else t
+    years = [m for m in re.finditer(r"[\s(\[]((?:19|20)\d{2})\b", head) if m.start() > 0]
+    name = _tidy(head[:years[-1].start()] if years else head)
+    return name if name and not JUNK_TITLE.search(name) else None
 
 
 def pretty_title(t):
-    """'Big.Test.Movie.2024.1080p.mkv' -> 'Big Test Movie (2024)'; episodes keep their SxxEyy."""
-    t = re.sub(r"\.(mkv|mp4|avi|mov|webm|m4v|ts|m2ts|wmv|flv|mpg|mpeg)$", "", (t or "").strip(), flags=re.I)
-    if " " not in t:
-        t = re.sub(r"[._]+", " ", t)
-    ep = re.match(r"^(.*?\bS\d{1,2}E\d{1,3})\b", t, re.I)
-    if ep:
-        return ep.group(1).strip()
-    m = re.match(r"^(.+?)[\s(\[]+((?:19|20)\d{2})\b", t)
-    if m:
-        return f"{m.group(1).strip(' -')} ({m.group(2)})"
-    return re.split(r"\s(?:2160p|1080p|720p|480p|4k|web|bluray|hdr|x26[45])\b", t, flags=re.I)[0].strip() or t
+    """Title shown in Continue watching: 'Interstellar', or 'Breaking Bad S02 E05'."""
+    return parse_title(t) or _tidy(re.sub(VIDEO_EXT, "", t or "", flags=re.I)) or "Video"
+
+
+def name_in_url(path):
+    """A file name carried by the link itself: ?response-content-disposition=...filename="..." or the last path part."""
+    if not re.match(r"^https?://", path or ""):
+        return os.path.basename(path or "")
+    from urllib.parse import urlsplit, parse_qs, unquote
+    u = urlsplit(path)
+    for k, v in parse_qs(u.query).items():
+        if "disposition" in k.lower():
+            m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", v[0], re.I)
+            if m:
+                return unquote(m.group(1))
+    last = unquote(u.path.rstrip("/").rsplit("/", 1)[-1])
+    return last if re.search(VIDEO_EXT, last, re.I) else ""
+
+
+def name_from_server(url):
+    """Ask the server for the file name (Content-Disposition), reading only one byte. '' if it has none."""
+    import urllib.request
+    from urllib.parse import unquote, urlsplit
+    try:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            cd = r.headers.get("Content-Disposition") or ""
+            final = r.url
+        m = re.search(r"filename\*=(?:UTF-8|utf-8)''([^;]+)", cd) or re.search(r"filename=\"?([^\";]+)", cd)
+        if m:
+            return unquote(m.group(1)).strip()
+        last = unquote(urlsplit(final).path.rsplit("/", 1)[-1])
+        return last if re.search(VIDEO_EXT, last, re.I) else ""
+    except Exception:
+        return ""
+
+
+def best_title(*candidates):
+    """First candidate that names a movie or an episode, cleaned; None if none of them does."""
+    for c in candidates:
+        t = parse_title(c) if c else None
+        if t:
+            return t
+    return None
 
 
 def source_kind(path):
@@ -973,7 +1161,17 @@ class App(tk.Tk):
         self.converting = False
         self.current = None
         self.hist = load_hist()  # continue watching
+        for e in self.hist:  # older versions kept titles like "Downloaded From ...": name them again
+            e["title"] = best_title(e.get("title"), name_in_url(e["path"])) or "Stremio video"
         self._now, self._hist_tick = None, 0
+        self._names = {}  # stream link -> file name from its server (None while asking)
+        self._shown_title = None
+        unnamed = [e["path"] for e in self.hist if e["title"] == "Stremio video" and re.match(r"^https?://", e["path"])]
+        if unnamed:
+            def ask_all():
+                got = {p: name_from_server(p) for p in unnamed}
+                self.call_soon(lambda: self._name_history(got))
+            threading.Thread(target=ask_all, daemon=True).start()
         self._icon_img = make_icon_image()
         if self._icon_img is not None:
             from PIL import ImageTk
@@ -988,6 +1186,7 @@ class App(tk.Tk):
         self._start_tray()
         self._start_single_instance_server()
         self.after(800, self._poll)
+        self.after(4000, self._gpu_test)  # first run with a GPU mode: measure the GPU once
 
     def _mpv_worker(self):
         while True:
@@ -1089,6 +1288,8 @@ class App(tk.Tk):
                 self._build_default_player_card(page)
             for title, rows in cards:
                 self._settings_card(page, title, rows)
+                if title == "CPU / GPU":
+                    self._build_gpu_status(page)
             if name == "Audio & Sync":
                 self._button_row(page, [("\uE895", "Re-sync now", self.resync, True),
                                         ("\uE72C", "Reset audio delay", self.reset_delay, False)])
@@ -1152,6 +1353,56 @@ class App(tk.Tk):
             right.pack(side="left", fill="x", expand=True)
             self.controls[key] = self._make_control(right, key, kind)
             left.configure(height=max(px(44), right.winfo_reqheight()))
+
+    def _build_gpu_status(self, page):
+        card = Card(page.inner)
+        card.pack(fill="x", padx=px(28), pady=(0, px(6)))
+        self.proc_help = tk.Label(card.body, font=(UI, 9), bg=CARD, fg=DIM, justify="left", anchor="w",
+                                  wraplength=px(700))
+        self.proc_help.pack(fill="x")
+        # wrap to the card's real width (the window can be any size)
+        self.proc_help.bind("<Configure>", lambda e: e.widget.config(wraplength=max(px(200), e.width - px(8))))
+        row = tk.Frame(card.body, bg=CARD)
+        row.pack(fill="x", pady=(px(10), 0))
+        self.gpu_lbl = tk.Label(row, font=(UI, 9, "bold"), bg=CARD, fg=TXT, anchor="w")
+        self.gpu_lbl.pack(side="left")
+        Pill(row, "Test GPU again", lambda: self._gpu_test(force=True), bg=CARD, icon="\uE9D9",
+             font_size=9, padx=14, pady=6).pack(side="right")
+        self._paint_gpu()
+
+    def _paint_gpu(self, testing=None):
+        try:
+            self.proc_help.config(text=PROCESSING_HELP.get(self.cfg.get("processing", "auto"), ""))
+            self.gpu_lbl.config(text=testing or gpu_summary(self.cfg, load_gpu()), fg=ACC if testing else TXT)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _gpu_test(self, force=False):
+        """Run the GPU speed test in the background when GPU modes need it (once per GPU and RIFE model)."""
+        if getattr(self, "_gpu_testing", False):
+            return
+        data = load_gpu()
+        model = self.cfg.get("rife_model")
+        if not force and (self.cfg.get("processing") not in ("auto", "gpu")
+                          or (data and model in (data.get("pps") or {}))):
+            return
+        if self._player_running() and not force:  # don't load the GPU under a playing video; try later
+            self.after(30000, self._gpu_test)
+            return
+        self._gpu_testing = True
+        self._paint_gpu("Testing your GPU…")
+
+        def work():
+            res = run_gpu_test(model, lambda t: self.call_soon(self._paint_gpu, t))
+            self.call_soon(done, res)
+
+        def done(res):
+            self._gpu_testing = False
+            self._paint_gpu(None if res else "GPU test failed (RIFE not available) · MVTools will be used")
+            if res:
+                self._reload_player()
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _button_row(self, page, buttons):
         row = tk.Frame(page.inner, bg=BG)
@@ -1425,6 +1676,10 @@ class App(tk.Tk):
             lbl = tk.Label(c, text="—", font=(UI, 9), bg=CHIP, fg=TXT)
             lbl.pack(side="left", padx=(px(6), 0))
             self.chip[key] = lbl
+        self.stats_btn = Pill(chips, "Stats on video", self._toggle_stats, bg=CARD, icon="",
+                              font_size=9, padx=14, pady=6)
+        self.stats_btn.pack(side="right")
+        self.stats_btn.set_selected(bool(self.cfg.get("stats")))
 
         self._button_row(page, [("\uE768", "Open & play video", self.play, True),
                                 ("\uE8AB", "Convert a file", lambda: self.show_page("Convert"), False),
@@ -1942,6 +2197,15 @@ class App(tk.Tk):
                 "sub_on": ("sub-visibility", self.cfg["sub_on"])}
         if key in live:
             self.mpv_async("set_property", *live[key])
+        if key == "stats":
+            self._apply_stats(self.cfg["stats"])
+        if key == "processing":
+            self.mpv_async("set_property", "hwdec", self._hwdec())
+            self._paint_gpu()
+            self._gpu_test()
+        if key == "rife_model":
+            self._paint_gpu()
+            self._gpu_test()
         if key == "autosync":
             self.mpv_async("script-message", "flowframe-autosync", "yes" if self.cfg["autosync"] else "no")
         if key == "autostart":
@@ -1987,15 +2251,35 @@ class App(tk.Tk):
         self._set("audio_delay", 0)
         self._changed("audio_delay")
 
+    def _toggle_stats(self):
+        self._apply_stats(not self.cfg.get("stats"))
+
+    def _apply_stats(self, on, from_player=False):
+        """One switch for the stats overlay: Home button, Player page setting and the button on the video."""
+        self.cfg["stats"] = bool(on)
+        if "stats" in self.controls:
+            self._set("stats", bool(on))
+        self._write_cfg()
+        try:
+            self.stats_btn.set_selected(bool(on))
+        except (tk.TclError, AttributeError):
+            pass
+        if not from_player:
+            self.mpv_async("script-message", "flowframe-stats", "yes" if on else "no")
+
+    def _hwdec(self):
+        return "no" if self.cfg.get("processing") == "cpu" else "auto-copy"
+
     def _mpv_args(self):
         c = self.cfg
-        a = [f"--hwdec={c['hwdec']}", f"--video-sync={c['video_sync']}", f"--audio-delay={c['audio_delay'] / 1000.0}",
+        a = [f"--hwdec={self._hwdec()}", f"--video-sync={c['video_sync']}", f"--audio-delay={c['audio_delay'] / 1000.0}",
              "--force-window=yes", "--keep-open=yes", f"--save-position-on-quit={'yes' if c['resume'] else 'no'}",
              f"--fullscreen={'yes' if c['fullscreen'] else 'no'}", f"--ontop={'yes' if c['ontop'] else 'no'}",
              f"--sub-visibility={'yes' if c['sub_on'] else 'no'}",
-             f"--script-opts=flowframe_autosync-enabled={'yes' if c['autosync'] else 'no'}",
+             f"--script-opts=flowframe_autosync-enabled={'yes' if c['autosync'] else 'no'},"
+             f"flowframe_stats-enabled={'yes' if c.get('stats') else 'no'}",
              f"--input-ipc-server={PIPE}", f"--vf={vf_string()}", f"--input-conf={INPUT_CONF}",
-             f"--script={AUTOSYNC}", "--title=${media-title} — FlowFrame"]
+             f"--script={AUTOSYNC}", f"--script={STATS_LUA}", "--title=${media-title} — FlowFrame"]
         if c["alang"]:
             a.append(f"--alang={c['alang']}")
         if c["slang"]:
@@ -2024,6 +2308,7 @@ class App(tk.Tk):
                 ("src", "container-fps"), ("out", "estimated-vf-fps"), ("sync", "avsync"),
                 ("drop", "frame-drop-count"), ("vf", "vf"), ("title", "media-title"),
                 ("w", "video-params/w"), ("h", "video-params/h"), ("pause", "pause"),
+                ("stats", "user-data/flowframe-stats"),
                 ("path", "path"), ("pos", "time-pos"), ("dur", "duration"))}
 
         def done(d):
@@ -2045,7 +2330,7 @@ class App(tk.Tk):
                 self.chip["prof"].config(text=self.cfg.get("profile", ""))
             else:
                 active = any(f.get("label") == "ff" and f.get("enabled", True) for f in (d["vf"] or []))
-                title = d["title"] or ""
+                title = self._title(d.get("path"), d["title"]) if d.get("path") else (d["title"] or "")
                 self.now_lbl.config(text=(title[:80] + "…") if len(title) > 80 else title or "Playing")
                 state = "PAUSED" if d["pause"] else ("SMOOTH" if active and self.cfg["enabled"] else "ORIGINAL")
                 self.badge.config(text="● " + state, fg=ACC if state == "SMOOTH" else DIM)
@@ -2059,15 +2344,47 @@ class App(tk.Tk):
                     self.chip["sync"].config(text="A-V —", fg=TXT)
                 self.chip["drop"].config(text=f"{d['drop'] or 0} dropped", fg=WARN if d["drop"] else TXT)
                 self.chip["res"].config(text=f"{d['w']}×{d['h']}" if d["w"] else "—")
+                if isinstance(d.get("stats"), bool) and d["stats"] != bool(self.cfg.get("stats")):
+                    self._apply_stats(d["stats"], from_player=True)  # switched with the button on the video
                 self.chip["prof"].config(text=self.cfg.get("profile", ""))
 
         threading.Thread(target=lambda: self.call_soon(done, work()), daemon=True).start()
+
+    def _title(self, path, media_title):
+        """Clean name for what is playing: movie name, or 'Show S02 E05'. Streams are asked for their file name once."""
+        if re.match(r"^https?://", path or "") and path not in self._names:
+            self._names[path] = None
+
+            def ask():
+                name = name_from_server(path)
+                self.call_soon(lambda: self._got_name(path, name))
+            threading.Thread(target=ask, daemon=True).start()
+        old = next((e.get("title") for e in self.hist if e["path"] == path), None)
+        t = best_title(self._names.get(path), name_in_url(path), media_title, old) or "Stremio video"
+        want = (path, t if t != "Stremio video" else "")
+        if path and self._shown_title != want:  # the player window shows the clean name too ("" = its own)
+            self._shown_title = want
+            self.mpv_async("set_property", "force-media-title", want[1])
+        return t
+
+    def _name_history(self, got):
+        changed = False
+        for e in self.hist:
+            t = best_title(got.get(e["path"]))
+            if t:
+                e["title"], changed = t, True
+        if changed:
+            save_hist(self.hist)
+            self._fill_continue()
+
+    def _got_name(self, path, name):
+        self._names[path] = name
 
     def _track(self, d):
         """Keep the Continue watching list up to date from the running player."""
         now = None
         if d and d.get("path") and isinstance(d.get("pos"), (int, float)):
-            now = (d["path"], d.get("title") or "", float(d["pos"]),
+            now = (d["path"], self._title(d["path"], d.get("title")), float(d["pos"]),
                    float(d["dur"]) if isinstance(d.get("dur"), (int, float)) else 0.0)
         prev = self._now
         if prev and (now is None or now[0] != prev[0]):  # stopped, or another video started
